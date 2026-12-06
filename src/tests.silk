@@ -1,6 +1,7 @@
 //! Unit tests. Run with `silk test --root src/tests.silk` inside the container.
 
 import silk.num.u64
+import silk.num.usize
 import base { mr, ptrOf, emptyBytes }
 import base
 import u256 { U256 }
@@ -94,6 +95,44 @@ test fn divisionIdentityHolds() {
   }
   if !u256.isZero(u256.divide(x, u256.zero(), false)) { Intrinsic.trap("x/0") }
   if !u256.isZero(u256.divide(x, u256.zero(), true)) { Intrinsic.trap("x%0") }
+}
+
+test fn fastReciprocalMatchesDivision() {
+  // Edge divisors, then a xorshift walk over normalized divisors.
+  let edges: [u64; 6] = [0x8000000000000000, 0x8000000000000001, 0xffffffffffffffff, 0xfffffffffffffffe, 0x80000000ffffffff, 0xc000000000000000]
+  let mut i: usize = 0
+  while i < 6 {
+    if u256.reciprocal(edges[i]) != u256.reciprocalByDivision(edges[i]) { Intrinsic.trap("edge reciprocal") }
+    i = i + 1
+  }
+  let mut x: u64 = 0x9e3779b97f4a7c15
+  let mut round: u64 = 0
+  while round < 200000 {
+    x = x ^ u64.wrappingMultiply(x, 8192)
+    x = x ^ (x / 128)
+    x = x ^ u64.wrappingMultiply(x, 131072)
+    let d = x | 0x8000000000000000
+    if u256.reciprocal(d) != u256.reciprocalByDivision(d) { Intrinsic.trap("reciprocal") }
+    round = round + 1
+  }
+}
+
+test fn divisionByOneLimbMatchesIdentity() {
+  let mut x = word(0xfedcba9876543210, 0x0123456789abcdef, 0xdeadbeefcafebabe, 0x1122334455667788)
+  let divisors: [u64; 6] = [1, 25, 0xffffffff, 0x100000000, 0x8000000000000000, 0xffffffffffffffff]
+  let mut round: usize = 0
+  while round < 200 {
+    let mut i: usize = 0
+    while i < 6 {
+      let y = u256.from64(divisors[i])
+      let q = u256.divide(x, y, false)
+      let r = u256.divide(x, y, true)
+      if !u256.eq(u256.add(u256.mul(q, y), r), x) || !u256.lt(r, y) { Intrinsic.trap("one-limb division") }
+      i = i + 1
+    }
+    x = u256.add(u256.mul(x, u256.from64(0x9e3779b97f4a7c15)), u256.from64(usize.toU64(round)))
+    round = round + 1
+  }
 }
 
 test fn signedDivisionRoundsTowardZero() {

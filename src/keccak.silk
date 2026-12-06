@@ -223,23 +223,22 @@ pub fn keccak(p: [*]const u8, n: usize) -> U256 {
     permute(&mut st)
     at = at + 136
   }
+  // The last block: whole lanes, then the partial lane with the padding bits.
   let left = n - at
   let mut lane: usize = 0
-  while lane < 17 {
-    let mut v: u64 = 0
-    let mut k: usize = 0
-    while k < 8 {
-      let idx = lane * 8 + k
-      let mut byte: u64 = 0
-      if idx < left { byte = u8.toU64(rb(p, at + idx)) }
-      if idx == left { byte = byte ^ 1 }
-      if idx == 135 { byte = byte ^ 128 }
-      v = v | u64.shiftLeft(byte, usize.toU64(8 * k))
-      k = k + 1
-    }
-    st[lane] = st[lane] ^ v
+  while (lane + 1) * 8 <= left {
+    st[lane] = st[lane] ^ loadLe(p, at + 8 * lane)
     lane = lane + 1
   }
+  let mut v: u64 = 0
+  let mut k = lane * 8
+  while k < left {
+    v = v | u64.shiftLeft(u8.toU64(rb(p, at + k)), usize.toU64(8 * (k - lane * 8)))
+    k = k + 1
+  }
+  v = v | u64.shiftLeft(1, usize.toU64(8 * (left - lane * 8)))
+  st[lane] = st[lane] ^ v
+  st[16] = st[16] ^ 0x8000000000000000
   permute(&mut st)
   return U256 { a: u64.byteSwap(st[3]), b: u64.byteSwap(st[2]), c: u64.byteSwap(st[1]), d: u64.byteSwap(st[0]) }
 }

@@ -8,6 +8,7 @@ import silk.core.ownership { Copy }
 import silk.num.u64
 import silk.num.u32
 import silk.num.u8
+import silk.num.u16
 import silk.num.usize
 import base { wadd, wsub, wmul, shl, shr, b2u, rb, loadBe, storeBe }
 
@@ -117,10 +118,16 @@ pub fn not(x: U256) -> U256 { return U256 { a: ~x.a, b: ~x.b, c: ~x.c, d: ~x.d }
 fn hi(x: u64, y: u64) -> u64 { return u64.multiplyHigh(x, y) }
 
 /// The low 256 bits of the product.
+@inlineAlways
 pub fn mul(x: U256, y: U256) -> U256 {
   if (x.b | x.c | x.d | y.b | y.c | y.d) == 0 {
     return U256 { a: wmul(x.a, y.a), b: hi(x.a, y.a), c: 0, d: 0 }
   }
+  return mulWide(x, y)
+}
+
+@inlineNever
+fn mulWide(x: U256, y: U256) -> U256 {
   // Column sums with carries, truncated at 256 bits.
   let r0 = wmul(x.a, y.a)
   let k = hi(x.a, y.a)
@@ -170,6 +177,7 @@ fn limb(x: U256, i: u64) -> u64 {
 }
 
 /// `x << n` for `n < 256`.
+@inlineNever
 pub fn shlBits(x: U256, n: u64) -> U256 {
   let w = n / 64
   let s = n % 64
@@ -195,6 +203,7 @@ pub fn shlBits(x: U256, n: u64) -> U256 {
 }
 
 /// `x >> n` for `n < 256`, filling with `fill` (zero, or all ones for an arithmetic shift).
+@inlineNever
 pub fn shrFill(x: U256, n: u64, fill: u64) -> U256 {
   let w = n / 64
   let s = n % 64
@@ -250,6 +259,7 @@ pub fn opByte(index: U256, value: U256) -> U256 {
 }
 
 /// EVM SIGNEXTEND: extend the sign of byte `index` of `value`.
+@inlineNever
 pub fn opSignExtend(index: U256, value: U256) -> U256 {
   if !fits64(index) || index.a >= 31 { return value }
   let bit = 8 * index.a + 7
@@ -311,24 +321,63 @@ fn div128(hi0: u64, lo: u64, d0: u64) -> QR {
   return QR { q: wadd(shl(q1, 32), q0), r: rem }
 }
 
+/// The reciprocal of a normalized divisor by one 128-by-64 division. Slow; `reciprocal` must
+/// agree with it, and the unit tests check that.
+pub fn reciprocalByDivision(d: u64) -> u64 { return div128(~d, ALL, d).q }
+
+static fn makeReciprocalTable() -> [u16; 256] {
+  let mut t: [u16; 256] = [0; 256]
+  let mut i: usize = 0
+  while i < 256 {
+    t[i] = usize.toU16(0x7fd00 / (256 + i))
+    i = i + 1
+  }
+  return t
+}
+
+/// Nine-bit reciprocal seeds: entry `i` is floor((2^19 - 3 * 2^8) / (256 + i)).
+const RECIPROCAL_SEEDS: [u16; 256] = makeReciprocalTable()
+
+/// The reciprocal of a normalized divisor (top bit set): floor((2^128 - 1) / d) - 2^64.
+/// A table seed and three Newton steps, with no hardware division (Möller and Granlund,
+/// "Improved division by invariant integers", algorithm 3).
+pub fn reciprocal(d: u64) -> u64 {
+  let v0 = u16.toU64(RECIPROCAL_SEEDS[u64.toUsize(shr(d, 55) & 0xff)])
+  let d40 = wadd(shr(d, 24), 1)
+  let v1 = wsub(wsub(shl(v0, 11), shr(wmul(wmul(v0, v0), d40), 40) & LOW32), 1)
+  let v2 = wadd(shl(v1, 13), shr(wmul(v1, wsub(0x1000000000000000, wmul(v1, d40))), 47))
+  let d0 = d & 1
+  let d63 = wadd(shr(d, 1), d0)
+  let e = wsub(shr(v2, 1) & wsub(0, d0), wmul(v2, d63))
+  let v3 = wadd(shr(hi(v2, e), 1), shl(v2, 31))
+  let low = wmul(v3, d)
+  let carry = b2u(wadd(low, d) < low)
+  return wsub(wsub(v3, wadd(wadd(hi(v3, d), d), carry)), 0)
+}
+
+/// Divides `u1:u0` by the normalized divisor `d` using its reciprocal `v` (Möller and Granlund).
+/// The caller guarantees `u1 < d`. This replaces a hardware division with two multiplications.
+@inlineAlways
+fn div2by1(u1: u64, u0: u64, d: u64, v: u64) -> QR {
+  let low = wmul(v, u1)
+  let q0 = wadd(low, u0)
+  let mut q1 = wadd(wadd(wadd(hi(v, u1), u1), b2u(q0 < low)), 1)
+  let mut r = wsub(u0, wmul(q1, d))
+  if r > q0 {
+    q1 = wsub(q1, 1)
+    r = wadd(r, d)
+  }
+  if r >= d {
+    q1 = wadd(q1, 1)
+    r = wsub(r, d)
+  }
+  return QR { q: q1, r: r }
+}
+
 /// Knuth D. `u` holds `m` limbs of dividend with one spare limb above them; `v` holds `n >= 1`
 /// limbs with a nonzero top limb, and `m >= n`. On return `q` holds the quotient and the low `n`
 /// limbs of `u` hold the remainder.
 fn divLimbs(u: &mut [u64; 9], m: usize, v: &mut [u64; 4], n: usize, q: &mut [u64; 9]) -> () {
-  if n == 1 {
-    let d = v[0]
-    let mut carry: u64 = 0
-    let mut j = m
-    while j > 0 {
-      j = j - 1
-      let step = div128(carry, u[j], d)
-      q[j] = step.q
-      carry = step.r
-      u[j] = 0
-    }
-    u[0] = carry
-    return ()
-  }
   // Normalize so the top divisor limb has its high bit set.
   let s = u32.toU64(u64.leadingZeros(v[n - 1]))
   if s != 0 {
@@ -350,6 +399,22 @@ fn divLimbs(u: &mut [u64; 9], m: usize, v: &mut [u64; 4], n: usize, q: &mut [u64
     u[m] = 0
   }
   let vTop = v[n - 1]
+  let rec = reciprocal(vTop)
+  if n == 1 {
+    // One divisor limb: a chain of 2-by-1 divisions from the top limb down.
+    let mut rem = u[m]
+    let mut j = m
+    while j > 0 {
+      j = j - 1
+      let step = div2by1(rem, u[j], vTop, rec)
+      q[j] = step.q
+      rem = step.r
+      u[j] = 0
+    }
+    u[m] = 0
+    u[0] = shr(rem, s)
+    return ()
+  }
   let vNext = v[n - 2]
   let mut j = m - n + 1
   while j > 0 {
@@ -361,7 +426,7 @@ fn divLimbs(u: &mut [u64; 9], m: usize, v: &mut [u64; 4], n: usize, q: &mut [u64
     let mut rhat: u64 = 0
     let mut check = true
     if uTop < vTop {
-      let step = div128(uTop, uMid, vTop)
+      let step = div2by1(uTop, uMid, vTop, rec)
       digit = step.q
       rhat = step.r
     } else {
@@ -431,14 +496,45 @@ fn limbCount(x: U256) -> usize {
 }
 
 /// Quotient (or remainder when `rem`) of `x / y`; zero when `y` is zero.
+@inlineAlways
 pub fn divide(x: U256, y: U256, rem: bool) -> U256 {
-  if fits64(y) {
-    let d = y.a
-    if d == 0 { return zero() }
-    if fits64(x) {
-      return from64(if rem { x.a % d } else { x.a / d })
-    }
+  if (x.b | x.c | x.d | y.b | y.c | y.d) == 0 {
+    if y.a == 0 { return zero() }
+    return from64(if rem { x.a % y.a } else { x.a / y.a })
   }
+  return divideWide(x, y, rem)
+}
+
+/// Divides by a nonzero one-limb divisor: normalize, take one reciprocal, then four 2-by-1 steps.
+fn divideByLimb(x: U256, d0: u64, rem: bool) -> U256 {
+  let s = u32.toU64(u64.leadingZeros(d0))
+  let d = shl(d0, s)
+  let v = reciprocal(d)
+  let mut u4: u64 = 0
+  let mut u3 = x.d
+  let mut u2 = x.c
+  let mut u1 = x.b
+  let mut u0 = x.a
+  if s != 0 {
+    let r = 64 - s
+    u4 = shr(x.d, r)
+    u3 = shl(x.d, s) | shr(x.c, r)
+    u2 = shl(x.c, s) | shr(x.b, r)
+    u1 = shl(x.b, s) | shr(x.a, r)
+    u0 = shl(x.a, s)
+  }
+  let q3 = div2by1(u4, u3, d, v)
+  let q2 = div2by1(q3.r, u2, d, v)
+  let q1 = div2by1(q2.r, u1, d, v)
+  let q0 = div2by1(q1.r, u0, d, v)
+  if rem { return from64(shr(q0.r, s)) }
+  return U256 { a: q0.q, b: q1.q, c: q2.q, d: q3.q }
+}
+
+@inlineNever
+fn divideWide(x: U256, y: U256, rem: bool) -> U256 {
+  if isZero(y) { return zero() }
+  if fits64(y) { return divideByLimb(x, y.a, rem) }
   if lt(x, y) { return if rem { x } else { zero() } }
   let mut u: [u64; 9] = [x.a, x.b, x.c, x.d, 0, 0, 0, 0, 0]
   let mut v: [u64; 4] = [y.a, y.b, y.c, y.d]
@@ -449,6 +545,7 @@ pub fn divide(x: U256, y: U256, rem: bool) -> U256 {
 }
 
 /// Signed quotient or remainder with EVM rounding toward zero.
+@inlineNever
 pub fn sdivide(x: U256, y: U256, rem: bool) -> U256 {
   let nx = isNeg(x)
   let ny = isNeg(y)
@@ -472,6 +569,7 @@ fn reduce(u: &mut [u64; 9], m: U256) -> U256 {
 }
 
 /// `(x + y) mod m`, zero when `m` is zero.
+@inlineNever
 pub fn addmod(x: U256, y: U256, m: U256) -> U256 {
   if isZero(m) { return zero() }
   let s = add(x, y)
@@ -482,6 +580,7 @@ pub fn addmod(x: U256, y: U256, m: U256) -> U256 {
 }
 
 /// `(x * y) mod m`, zero when `m` is zero.
+@inlineNever
 pub fn mulmod(x: U256, y: U256, m: U256) -> U256 {
   if isZero(m) { return zero() }
   let xs: [u64; 4] = [x.a, x.b, x.c, x.d]
@@ -512,6 +611,7 @@ pub fn mulmod(x: U256, y: U256, m: U256) -> U256 {
 }
 
 /// `base ** exponent` modulo 2^256.
+@inlineNever
 pub fn exp(base0: U256, exponent: U256) -> U256 {
   let mut base = base0
   let mut e = exponent

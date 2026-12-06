@@ -17,42 +17,56 @@ import silk.num.i64
 import silk.num.i16
 import base { mr, rb, rw, ww, r32, w32, manyOf, oneOf, sizeOf, loadBe, shl, shr }
 import base
-import state { Arena, Schedule, alloc }
+import state { Arena, Schedule, alloc, allocZero }
 import u256 { U256 }
 import u256
 
-/// Handler ids. Ids below 256 are plain opcodes.
-pub const H_BEGIN: u64 = 256
-pub const H_PUSH: u64 = 257
-pub const H_PUSH64: u64 = 258
-pub const H_PUSH256: u64 = 259
-pub const H_POPN: u64 = 260
-pub const H_JUMP_S: u64 = 261
-pub const H_JUMPI_S: u64 = 262
-pub const H_ISZERO_JUMPI: u64 = 263
-pub const H_LT_JUMPI: u64 = 264
-pub const H_GT_JUMPI: u64 = 265
-pub const H_EQ_JUMPI: u64 = 266
-pub const H_MASK160: u64 = 267
-pub const H_DUP2_MSTORE: u64 = 268
-pub const H_PUSH_MLOAD: u64 = 269
-pub const H_PUSH_MSTORE: u64 = 270
-pub const H_SWAP1_POP: u64 = 271
-pub const H_FAIL: u64 = 272
-pub const H_IMM_ADD: u64 = 273
-pub const H_IMM_SUB: u64 = 274
-pub const H_IMM_MUL: u64 = 275
-pub const H_IMM_AND: u64 = 276
-pub const H_IMM_OR: u64 = 277
-pub const H_IMM_SHL: u64 = 278
-pub const H_IMM_SHR: u64 = 279
-pub const H_IMM_LT: u64 = 280
-pub const H_IMM_GT: u64 = 281
-pub const H_IMM_EQ: u64 = 282
-pub const H_IMM_DIV: u64 = 283
-
-/// A map entry for a code offset that does not start a block.
-pub const UNSEEN: u32 = 0xffffffff
+/// Tier 1 handler ids. They are a dense numbering of their own, unrelated to opcode values, so
+/// the dispatch loop compiles to one jump table.
+///
+/// - 0 is STOP.
+/// - 1..19 are the binary operations in `binIndex` order.
+/// - `H_IMM`, `H_DUP`, `H_SWAP` and `H_RIMM` plus a `binIndex` are their fused forms.
+/// - 96..114 are the other operations the loop runs inline.
+/// - 115..131 exist only in schedules.
+/// - `H_SLOW` runs any other opcode out of line, with the opcode in operand `a`.
+pub const H_BIN: u64 = 1
+/// `PUSH imm; OP` with the immediate as the top operand.
+pub const H_IMM: u64 = 20
+/// `DUPn; OP` with `n` in operand `a`.
+pub const H_DUP: u64 = 39
+/// `SWAPn; OP` with `n` in operand `a`.
+pub const H_SWAP: u64 = 58
+/// `PUSH imm; SWAP1; OP` with the immediate as the second operand.
+pub const H_RIMM: u64 = 77
+pub const H_POP: u64 = 103
+pub const H_DUPN: u64 = 113
+pub const H_SWAPN: u64 = 114
+pub const H_BEGIN: u64 = 115
+pub const H_PUSH: u64 = 116
+pub const H_PUSH64: u64 = 117
+pub const H_PUSH256: u64 = 118
+pub const H_POPN: u64 = 119
+pub const H_JUMP_S: u64 = 120
+pub const H_JUMPI_S: u64 = 121
+pub const H_ISZERO_JUMPI: u64 = 122
+pub const H_LT_JUMPI: u64 = 123
+pub const H_GT_JUMPI: u64 = 124
+pub const H_EQ_JUMPI: u64 = 125
+pub const H_MASK160: u64 = 126
+pub const H_DUP2_MSTORE: u64 = 127
+pub const H_PUSH_MLOAD: u64 = 128
+pub const H_PUSH_MSTORE: u64 = 129
+/// `SWAPn; POP` with `n` in operand `a`.
+pub const H_SWAP_POP: u64 = 130
+pub const H_FAIL: u64 = 131
+pub const H_SLOW: u64 = 132
+/// `DUPn; ISZERO; PUSH dest; JUMPI` with `n` in operand `a`.
+pub const H_DUP_ISZERO_JUMPI: u64 = 133
+/// `DUPn; DUPm` with `n | m << 8` in operand `a`.
+pub const H_DUP_DUP: u64 = 134
+/// `SWAPn; SWAPm` with `n | m << 8` in operand `a`.
+pub const H_SWAP_SWAP: u64 = 135
 
 /// Code longer than this stays in Tier 0.
 pub const MAX_SCHEDULED: usize = 49152
@@ -200,21 +214,58 @@ pub fn immediate(code: [*]const u8, n: usize, at: usize, len: usize) -> U256 {
   return r
 }
 
-/// The handler that fuses `PUSH imm` with the following opcode, or 0.
-fn fusedImm(op: u64) -> u64 {
+/// The position of a binary operation among the fused families, or 99 for any other opcode.
+fn binIndex(op: u64) -> u64 {
   return match op {
-    0x01 => H_IMM_ADD
-    0x03 => H_IMM_SUB
-    0x02 => H_IMM_MUL
-    0x16 => H_IMM_AND
-    0x17 => H_IMM_OR
-    0x1b => H_IMM_SHL
-    0x1c => H_IMM_SHR
-    0x10 => H_IMM_LT
-    0x11 => H_IMM_GT
-    0x14 => H_IMM_EQ
-    0x04 => H_IMM_DIV
-    _ => 0
+    0x01 => 0
+    0x02 => 1
+    0x03 => 2
+    0x04 => 3
+    0x05 => 4
+    0x06 => 5
+    0x07 => 6
+    0x10 => 7
+    0x11 => 8
+    0x12 => 9
+    0x13 => 10
+    0x14 => 11
+    0x16 => 12
+    0x17 => 13
+    0x18 => 14
+    0x1a => 15
+    0x1b => 16
+    0x1c => 17
+    0x1d => 18
+    _ => 99
+  }
+}
+
+/// Is `op` a binary operation that has fused forms?
+fn fusable(op: u64) -> bool { return binIndex(op) != 99 }
+
+/// The Tier 1 handler that runs a plain opcode inline, or `H_SLOW`.
+fn plainId(op: u64) -> u64 {
+  if binIndex(op) != 99 { return H_BIN + binIndex(op) }
+  return match op {
+    0x00 => 0
+    0x08 => 96
+    0x09 => 97
+    0x0a => 98
+    0x0b => 99
+    0x15 => 100
+    0x19 => 101
+    0x1e => 102
+    0x50 => 103
+    0x51 => 104
+    0x52 => 105
+    0x53 => 106
+    0x56 => 107
+    0x57 => 108
+    0x58 => 109
+    0x59 => 110
+    0x5a => 111
+    0x5f => 112
+    _ => H_SLOW
   }
 }
 
@@ -289,14 +340,11 @@ pub fn compile(arena: &mut Arena, code: [*]const u8, n: usize, fork: u32) -> *mu
   let s = mr(&mut sh)
   let cap = 3 * n + 16
   s.items = manyOf<u64>(alloc(&mut arena, cap * 8))
-  s.map = manyOf<u32>(alloc(&mut arena, (n + 1) * 4))
+  // A zero map entry means "no block starts here": item 0 is never a block.
+  s.map = manyOf<u32>(allocZero(&mut arena, (n + 1) * 4))
   let fix = manyOf<u32>(alloc(&mut arena, (n + 2) * 4))
   let mut fixes: usize = 0
   let mut i: usize = 0
-  while i <= n {
-    w32(s.map, i, UNSEEN)
-    i = i + 1
-  }
   let mut p = Pass { items: s.items, out: 1, block: 0, need: 0, peak: 0, delta: 0, gas: 0, tab: opTable(fork) }
   // Item 0 is where every invalid static jump lands.
   ww(s.items, 0, item(H_FAIL, 0, 0))
@@ -343,9 +391,15 @@ pub fn compile(arena: &mut Arena, code: [*]const u8, n: usize, fork: u32) -> *mu
         fixes = fixes + 1
         emit(&mut p, H_JUMPI_S, 0, dest)
         close(&mut p)
-      } else if small && fusedImm(after) != 0 && valid(&p, after) {
+      } else if small && fusable(after) && valid(&p, after) {
         use(&mut p, after)
-        emit(&mut p, fusedImm(after), 0, imm.a)
+        emit(&mut p, H_IMM + binIndex(after), 0, imm.a)
+      } else if small && after == 0x90 && next + 1 < n && fusable(u8.toU64(rb(code, next + 1))) && valid(&p, u8.toU64(rb(code, next + 1))) {
+        let third = u8.toU64(rb(code, next + 1))
+        use(&mut p, after)
+        use(&mut p, third)
+        emit(&mut p, H_RIMM + binIndex(third), 0, imm.a)
+        pc = next + 2
       } else if small && after == 0x51 {
         use(&mut p, after)
         emit(&mut p, H_PUSH_MLOAD, 0, imm.a)
@@ -385,15 +439,45 @@ pub fn compile(arena: &mut Arena, code: [*]const u8, n: usize, fork: u32) -> *mu
       emit(&mut p, h, 0, dest)
       pc = pc + len + 3
       close(&mut p)
+    } else if op >= 0x80 && op <= 0x9f && fusable(nb) && valid(&p, nb) {
+      use(&mut p, op)
+      use(&mut p, nb)
+      if op < 0x90 { emit(&mut p, H_DUP + binIndex(nb), op - 0x7f, 0) } else { emit(&mut p, H_SWAP + binIndex(nb), op - 0x8f, 0) }
+      pc = pc + 2
+    } else if op >= 0x80 && op <= 0x8f && nb == 0x15 && pc + 2 < n && rb(code, pc + 2) >= 0x60 && rb(code, pc + 2) <= 0x7f && pc + u8.toUsize(rb(code, pc + 2)) - 0x5c < n && rb(code, pc + u8.toUsize(rb(code, pc + 2)) - 0x5c) == 0x57 {
+      // DUPn ISZERO PUSH dest JUMPI: test a word in place.
+      let pushOp = u8.toU64(rb(code, pc + 2))
+      let len = u64.toUsize(pushOp - 0x5f)
+      let target = u256.loadN(base.off(code, pc + 3), len)
+      let dest: u64 = if u256.fits64(target) && target.a < usize.toU64(n) { target.a } else { usize.toU64(n) }
+      use(&mut p, op)
+      use(&mut p, nb)
+      use(&mut p, pushOp)
+      use(&mut p, 0x57)
+      w32(fix, fixes, usize.toU32(p.out))
+      fixes = fixes + 1
+      emit(&mut p, H_DUP_ISZERO_JUMPI, op - 0x7f, dest)
+      pc = pc + len + 4
+      close(&mut p)
+    } else if op >= 0x80 && op <= 0x8f && nb >= 0x80 && nb <= 0x8f {
+      use(&mut p, op)
+      use(&mut p, nb)
+      emit(&mut p, H_DUP_DUP, (op - 0x7f) | ((nb - 0x7f) * 256), 0)
+      pc = pc + 2
+    } else if op >= 0x90 && op <= 0x9f && nb >= 0x90 && nb <= 0x9f {
+      use(&mut p, op)
+      use(&mut p, nb)
+      emit(&mut p, H_SWAP_SWAP, (op - 0x8f) | ((nb - 0x8f) * 256), 0)
+      pc = pc + 2
     } else if op == 0x81 && nb == 0x52 {
       use(&mut p, op)
       use(&mut p, nb)
       emit(&mut p, H_DUP2_MSTORE, 0, 0)
       pc = pc + 2
-    } else if op == 0x90 && nb == 0x50 {
+    } else if op >= 0x90 && op <= 0x9f && nb == 0x50 {
       use(&mut p, op)
       use(&mut p, nb)
-      emit(&mut p, H_SWAP1_POP, 0, 0)
+      emit(&mut p, H_SWAP_POP, op - 0x8f, 0)
       pc = pc + 2
     } else if op == 0x50 {
       let mut k: u64 = 0
@@ -402,16 +486,24 @@ pub fn compile(arena: &mut Arena, code: [*]const u8, n: usize, fork: u32) -> *mu
         pc = pc + 1
         k = k + 1
       }
-      if k == 1 { emit(&mut p, 0x50, 0, 0) } else { emit(&mut p, H_POPN, k, 0) }
+      if k == 1 { emit(&mut p, H_POP, 0, 0) } else { emit(&mut p, H_POPN, k, 0) }
     } else {
       use(&mut p, op)
-      emit(&mut p, op, 0, usize.toU64(pc))
+      if op >= 0x80 && op <= 0x8f {
+        emit(&mut p, H_DUPN, op - 0x7f, 0)
+      } else if op >= 0x90 && op <= 0x9f {
+        emit(&mut p, H_SWAPN, op - 0x8f, 0)
+      } else if plainId(op) == H_SLOW {
+        emit(&mut p, H_SLOW, op, usize.toU64(pc))
+      } else {
+        emit(&mut p, plainId(op), 0, usize.toU64(pc))
+      }
       pc = pc + 1
       if endsBlock(op) || op == 0xf3 || op == 0xfd || op == 0xff { close(&mut p) }
     }
   }
   // Running off the end of the code is STOP.
-  emit(&mut p, 0x00, 0, 0)
+  emit(&mut p, 0, 0, 0)
   close(&mut p)
   if p.out > cap { base.fatal(b"schedule overflow") }
   // Resolve static jump targets to item indexes. An invalid target lands on item 0.
@@ -420,8 +512,7 @@ pub fn compile(arena: &mut Arena, code: [*]const u8, n: usize, fork: u32) -> *mu
     let at = u32.toUsize(r32(fix, i))
     let it = rw(s.items, at)
     let target = u64.toUsize(shr(it, 32))
-    let m = r32(s.map, target)
-    let to: u64 = if m == UNSEEN { 0 } else { u32.toU64(m) }
+    let to = u32.toU64(r32(s.map, target))
     ww(s.items, at, (it & 0xffffffff) | shl(to, 32))
     i = i + 1
   }

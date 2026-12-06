@@ -26,7 +26,7 @@ import u256
 import keccak { keccak }
 import state { World, Account, Schedule, account, slot, saveWord, saveU256, saveCode, revert, warmAccount, warmSlot, isEmpty, isDelegated, delegate, touch, codeHash, dupBytes, alloc }
 import state
-import analysis { opTable, info, immediate, compile, UNSEEN, MAX_SCHEDULED }
+import analysis { opTable, info, immediate, compile, MAX_SCHEDULED }
 
 /// One call frame.
 pub struct Frame {
@@ -54,6 +54,9 @@ pub struct Frame {
   /// Set by a halting operation: 1 success, -1 revert.
   pub status: i32,
   pub out: Bytes,
+  /// The schedule and the item index at which Tier 1 starts or resumes.
+  pub sched: ?*mut Schedule,
+  pub resume: usize,
 }
 
 /// The outcome of a frame: 1 success, 0 failure (all gas consumed), -1 revert.
@@ -134,6 +137,8 @@ pub fn newFrame(me: *mut Account) -> Frame {
     retLen: 0,
     status: 0,
     out: noBytes(),
+    sched: Pointer.null<Schedule>(),
+    resume: 0,
   }
 }
 
@@ -406,430 +411,740 @@ fn warmUp(f: &mut Frame, local: u64, k: u64) -> u64 {
 const CONTINUE: u32 = 0
 const HALT: u32 = 1
 const FAIL: u32 = 2
+/// Tier 0 found the code hot: the frame holds a schedule and the item to resume at.
+const SWITCH: u32 = 3
+
+/// Reads the `k`-th word from the top of the stack, counting from 1. `sp` addresses the first
+/// free word.
+@inlineAlways
+fn pk(sp: [*]mut U256, k: usize) -> U256 {
+  unsafe { return Pointer.read(Pointer.atMut(sp, usize.wrappingSubtract(0, k))) }
+}
+
+/// Writes the `k`-th word from the top of the stack.
+@inlineAlways
+fn pt(sp: [*]mut U256, k: usize, v: U256) -> () {
+  unsafe { Pointer.write(Pointer.atMut(sp, usize.wrappingSubtract(0, k)), v) }
+}
+
+/// Moves the stack pointer by `d` words.
+@inlineAlways
+fn mv(sp: [*]mut U256, d: isize) -> [*]mut U256 { return Pointer.wrappingOffsetMut(sp, d) }
+
+/// Pushes a word and returns the new stack pointer.
+@inlineAlways
+fn push(sp: [*]mut U256, v: U256) -> [*]mut U256 {
+  unsafe { Pointer.write(Pointer.atMut(sp, 0), v) }
+  return mv(sp, 1)
+}
+
+/// Replaces the top two words with `v` and returns the new stack pointer.
+@inlineAlways
+fn bin(sp: [*]mut U256, v: U256) -> [*]mut U256 {
+  pt(sp, 2, v)
+  return mv(sp, -1)
+}
+
+/// Performs SWAPk in place and returns the word that becomes the top.
+@inlineAlways
+fn swapIn(sp: [*]mut U256, k: usize) -> U256 {
+  let x = pk(sp, k + 1)
+  pt(sp, k + 1, pk(sp, 1))
+  return x
+}
+
+/// Exchanges the top word with the `k`-th word from the top.
+@inlineAlways
+fn swapTop(sp: [*]mut U256, k: usize) -> () {
+  let top = pk(sp, 1)
+  pt(sp, 1, pk(sp, k))
+  pt(sp, k, top)
+}
+
+/// The number of words between the frame's stack base and `sp`.
+@inlineAlways
+fn depthOf(base: [*]mut U256, sp: [*]mut U256) -> usize {
+  return usize.wrappingSubtract(Pointer.addressMany<U256>(sp), Pointer.addressMany<U256>(base)) / 32
+}
+
+/// One binary opcode. `a` is the top of the stack and `b` the word below. Every call site passes
+/// a literal opcode, so the match folds away after inlining.
+@inlineAlways
+fn apply(op: u64, a: U256, b: U256) -> U256 {
+  return match op {
+    0x01 => u256.add(a, b)
+    0x02 => u256.mul(a, b)
+    0x03 => u256.sub(a, b)
+    0x04 => u256.divide(a, b, false)
+    0x05 => u256.sdivide(a, b, false)
+    0x06 => u256.divide(a, b, true)
+    0x07 => u256.sdivide(a, b, true)
+    0x10 => u256.from64(b2u(u256.lt(a, b)))
+    0x11 => u256.from64(b2u(u256.lt(b, a)))
+    0x12 => u256.from64(b2u(u256.slt(a, b)))
+    0x13 => u256.from64(b2u(u256.slt(b, a)))
+    0x14 => u256.from64(b2u(u256.eq(a, b)))
+    0x16 => u256.and(a, b)
+    0x17 => u256.or(a, b)
+    0x18 => u256.xor(a, b)
+    0x1a => u256.opByte(a, b)
+    0x1b => u256.opShl(a, b)
+    0x1c => u256.opShr(a, b)
+    _ => u256.opSar(a, b)
+  }
+}
+
+/// Tier 0: decode one opcode at a time from the bytecode. Returns `HALT` or `FAIL`, or `SWITCH`
+/// when the code became hot and the frame should continue in Tier 1.
+fn runT0(w: &mut World, f: &mut Frame, canSchedule: bool, threshold: u64) -> u32 {
+  let n = f.codeLen
+  let code = f.code
+  let tab = opTable(w.fork)
+  let base = f.stack
+  let expByte: i64 = if w.fork >= state.SPURIOUS { 50 } else { 10 }
+  let mut sp = base
+  let mut gas = f.gas
+  let mut pc: usize = 0
+  let mut localHeat: u64 = 0
+  let mut proven: [usize; 16] = [0; 16]
+  while true {
+    if pc >= n {
+      f.status = 1
+      f.gas = gas
+      f.out = noBytes()
+      return HALT
+    }
+    let h = u8.toU64(rb(code, pc))
+    let o = info(tab, u64.toUsize(h))
+    if u64.wrappingSubtract(usize.toU64(depthOf(base, sp)), u16.toU64(o.need)) > u16.toU64(o.span) { return FAIL }
+    gas = gsub(gas, u16.toI64(o.cost))
+    if gas < 0 { return FAIL }
+    let b = usize.toU64(pc)
+    pc = up(pc, 1)
+    match h {
+      // STOP
+      0x00 => {
+        f.status = 1
+        f.gas = gas
+        f.out = noBytes()
+        return HALT
+      }
+      // ADD
+      0x01 => { sp = bin(sp, apply(0x01, pk(sp, 1), pk(sp, 2))) }
+      // MUL
+      0x02 => { sp = bin(sp, apply(0x02, pk(sp, 1), pk(sp, 2))) }
+      // SUB
+      0x03 => { sp = bin(sp, apply(0x03, pk(sp, 1), pk(sp, 2))) }
+      // DIV
+      0x04 => { sp = bin(sp, apply(0x04, pk(sp, 1), pk(sp, 2))) }
+      // SDIV
+      0x05 => { sp = bin(sp, apply(0x05, pk(sp, 1), pk(sp, 2))) }
+      // MOD
+      0x06 => { sp = bin(sp, apply(0x06, pk(sp, 1), pk(sp, 2))) }
+      // SMOD
+      0x07 => { sp = bin(sp, apply(0x07, pk(sp, 1), pk(sp, 2))) }
+      // LT
+      0x10 => { sp = bin(sp, apply(0x10, pk(sp, 1), pk(sp, 2))) }
+      // GT
+      0x11 => { sp = bin(sp, apply(0x11, pk(sp, 1), pk(sp, 2))) }
+      // SLT
+      0x12 => { sp = bin(sp, apply(0x12, pk(sp, 1), pk(sp, 2))) }
+      // SGT
+      0x13 => { sp = bin(sp, apply(0x13, pk(sp, 1), pk(sp, 2))) }
+      // EQ
+      0x14 => { sp = bin(sp, apply(0x14, pk(sp, 1), pk(sp, 2))) }
+      // AND
+      0x16 => { sp = bin(sp, apply(0x16, pk(sp, 1), pk(sp, 2))) }
+      // OR
+      0x17 => { sp = bin(sp, apply(0x17, pk(sp, 1), pk(sp, 2))) }
+      // XOR
+      0x18 => { sp = bin(sp, apply(0x18, pk(sp, 1), pk(sp, 2))) }
+      // BYTE
+      0x1a => { sp = bin(sp, apply(0x1a, pk(sp, 1), pk(sp, 2))) }
+      // SHL
+      0x1b => { sp = bin(sp, apply(0x1b, pk(sp, 1), pk(sp, 2))) }
+      // SHR
+      0x1c => { sp = bin(sp, apply(0x1c, pk(sp, 1), pk(sp, 2))) }
+      // SAR
+      0x1d => { sp = bin(sp, apply(0x1d, pk(sp, 1), pk(sp, 2))) }
+      // ADDMOD
+      0x08 => {
+        pt(sp, 3, u256.addmod(pk(sp, 1), pk(sp, 2), pk(sp, 3)))
+        sp = mv(sp, -2)
+      }
+      // MULMOD
+      0x09 => {
+        pt(sp, 3, u256.mulmod(pk(sp, 1), pk(sp, 2), pk(sp, 3)))
+        sp = mv(sp, -2)
+      }
+      // EXP
+      0x0a => {
+        let e = pk(sp, 2)
+        gas = gsub(gas, u64.toI64(u256.byteLen(e)) * expByte)
+        if gas < 0 { return FAIL }
+        sp = bin(sp, u256.exp(pk(sp, 1), e))
+      }
+      // SIGNEXTEND
+      0x0b => { sp = bin(sp, u256.opSignExtend(pk(sp, 1), pk(sp, 2))) }
+      // ISZERO
+      0x15 => { pt(sp, 1, u256.from64(b2u(u256.isZero(pk(sp, 1))))) }
+      // NOT
+      0x19 => { pt(sp, 1, u256.not(pk(sp, 1))) }
+      // CLZ
+      0x1e => { pt(sp, 1, u256.from64(u256.clz(pk(sp, 1)))) }
+      // POP
+      0x50 => { sp = mv(sp, -1) }
+      // MLOAD
+      0x51 => {
+        let o = pk(sp, 1)
+        gas = memWord(&mut f, gas, o)
+        if gas < 0 { return FAIL }
+        pt(sp, 1, u256.load32(off(f.mem, u64.toUsize(o.a))))
+      }
+      // MSTORE
+      0x52 => {
+        let o = pk(sp, 1)
+        gas = memWord(&mut f, gas, o)
+        if gas < 0 { return FAIL }
+        u256.store32(offm(f.mem, u64.toUsize(o.a)), pk(sp, 2))
+        sp = mv(sp, -2)
+      }
+      // MSTORE8
+      0x53 => {
+        let o = pk(sp, 1)
+        gas = memTouch(&mut f, gas, o, u256.from64(1))
+        if gas < 0 { return FAIL }
+        wb(f.mem, u64.toUsize(o.a), u64.wrappingToU8(pk(sp, 2).a))
+        sp = mv(sp, -2)
+      }
+      // PC
+      0x58 => { sp = push(sp, u256.from64(b)) }
+      // MSIZE
+      0x59 => { sp = push(sp, u256.from64(usize.toU64(f.memSize))) }
+      // GAS
+      0x5a => { sp = push(sp, u256.from64(i64.toU64(gas))) }
+      // PUSH0
+      0x5f => { sp = push(sp, u256.zero()) }
+      // DUP1..DUP16
+      0x80..=0x8f => { sp = push(sp, pk(sp, u64.toUsize(h - 0x7f))) }
+      // SWAP1..SWAP16
+      0x90..=0x9f => {
+        let k = u64.toUsize(h - 0x8e)
+        let top = pk(sp, 1)
+        pt(sp, 1, pk(sp, k))
+        pt(sp, k, top)
+      }
+      // JUMP, JUMPI
+      0x56 | 0x57 => {
+        let dest = pk(sp, 1)
+        let mut take = true
+        if h == 0x57 {
+          take = !u256.isZero(pk(sp, 2))
+          sp = mv(sp, -2)
+        } else {
+          sp = mv(sp, -1)
+        }
+        if take {
+          if !u256.fits64(dest) || dest.a >= usize.toU64(n) { return FAIL }
+          let to = u64.toUsize(dest.a)
+          if rb(code, to) != 0x5b { return FAIL }
+          if proven[to & 15] != to + 1 {
+            if !isJumpdest(code, to) { return FAIL }
+            proven[to & 15] = to + 1
+          }
+          pc = to
+          if canSchedule {
+            localHeat = warmUp(&mut f, localHeat, 1)
+            if localHeat >= threshold {
+              // The code is hot. Compile it and continue this frame in Tier 1 at the target.
+              let made = adopt(&mut w, &mut f)
+              let mut sh = made
+              let at = r32(mr(&mut sh).map, to)
+              if at == 0 { return FAIL }
+              f.sched = made
+              f.resume = u32.toUsize(at)
+              f.sp = depthOf(base, sp)
+              f.gas = gas
+              return SWITCH
+            }
+          }
+        }
+      }
+      // JUMPDEST
+      0x5b => {}
+      // PUSH1..PUSH32
+      0x60..=0x7f => {
+        let len = u64.toUsize(h - 0x5f)
+        sp = push(sp, immediate(code, n, pc, len))
+        pc = up(pc, len)
+      }
+      // Everything that touches the world, memory ranges or other frames.
+      _ => {
+        f.sp = depthOf(base, sp)
+        f.gas = gas
+        let step = slowOp(&mut w, &mut f, h, b)
+        if step != CONTINUE { return step }
+        sp = stackAt(base, f.sp)
+        gas = f.gas
+      }
+    }
+  }
+  return FAIL
+}
+
+/// Tier 1: run the dispatch schedule from the frame's resume item. Returns `HALT` or `FAIL`.
+///
+/// Handler ids are the dense numbering of `analysis.silk`, so the whole dispatch is one jump
+/// table.
+fn runT1(w: &mut World, f: &mut Frame, items: [*]const u64, map: [*]const u32) -> u32 {
+  let n = f.codeLen
+  let base = f.stack
+  let expByte: i64 = if w.fork >= state.SPURIOUS { 50 } else { 10 }
+  let mut sp = stackAt(base, f.sp)
+  let mut gas = f.gas
+  let mut ip = f.resume
+  while true {
+    let it = rw(items, ip)
+    ip = up(ip, 1)
+    let h = it & 0xffff
+    let a = shr(it, 16) & 0xffff
+    let b = shr(it, 32)
+    match h {
+      // STOP
+      0 => {
+        f.status = 1
+        f.gas = gas
+        f.out = noBytes()
+        return HALT
+      }
+      // ADD
+      1 => { sp = bin(sp, apply(0x01, pk(sp, 1), pk(sp, 2))) }
+      // MUL
+      2 => { sp = bin(sp, apply(0x02, pk(sp, 1), pk(sp, 2))) }
+      // SUB
+      3 => { sp = bin(sp, apply(0x03, pk(sp, 1), pk(sp, 2))) }
+      // DIV
+      4 => { sp = bin(sp, apply(0x04, pk(sp, 1), pk(sp, 2))) }
+      // SDIV
+      5 => { sp = bin(sp, apply(0x05, pk(sp, 1), pk(sp, 2))) }
+      // MOD
+      6 => { sp = bin(sp, apply(0x06, pk(sp, 1), pk(sp, 2))) }
+      // SMOD
+      7 => { sp = bin(sp, apply(0x07, pk(sp, 1), pk(sp, 2))) }
+      // LT
+      8 => { sp = bin(sp, apply(0x10, pk(sp, 1), pk(sp, 2))) }
+      // GT
+      9 => { sp = bin(sp, apply(0x11, pk(sp, 1), pk(sp, 2))) }
+      // SLT
+      10 => { sp = bin(sp, apply(0x12, pk(sp, 1), pk(sp, 2))) }
+      // SGT
+      11 => { sp = bin(sp, apply(0x13, pk(sp, 1), pk(sp, 2))) }
+      // EQ
+      12 => { sp = bin(sp, apply(0x14, pk(sp, 1), pk(sp, 2))) }
+      // AND
+      13 => { sp = bin(sp, apply(0x16, pk(sp, 1), pk(sp, 2))) }
+      // OR
+      14 => { sp = bin(sp, apply(0x17, pk(sp, 1), pk(sp, 2))) }
+      // XOR
+      15 => { sp = bin(sp, apply(0x18, pk(sp, 1), pk(sp, 2))) }
+      // BYTE
+      16 => { sp = bin(sp, apply(0x1a, pk(sp, 1), pk(sp, 2))) }
+      // SHL
+      17 => { sp = bin(sp, apply(0x1b, pk(sp, 1), pk(sp, 2))) }
+      // SHR
+      18 => { sp = bin(sp, apply(0x1c, pk(sp, 1), pk(sp, 2))) }
+      // SAR
+      19 => { sp = bin(sp, apply(0x1d, pk(sp, 1), pk(sp, 2))) }
+      // PUSH+ADD
+      20 => { pt(sp, 1, apply(0x01, u256.from64(b), pk(sp, 1))) }
+      // PUSH+MUL
+      21 => { pt(sp, 1, apply(0x02, u256.from64(b), pk(sp, 1))) }
+      // PUSH+SUB
+      22 => { pt(sp, 1, apply(0x03, u256.from64(b), pk(sp, 1))) }
+      // PUSH+DIV
+      23 => { pt(sp, 1, apply(0x04, u256.from64(b), pk(sp, 1))) }
+      // PUSH+SDIV
+      24 => { pt(sp, 1, apply(0x05, u256.from64(b), pk(sp, 1))) }
+      // PUSH+MOD
+      25 => { pt(sp, 1, apply(0x06, u256.from64(b), pk(sp, 1))) }
+      // PUSH+SMOD
+      26 => { pt(sp, 1, apply(0x07, u256.from64(b), pk(sp, 1))) }
+      // PUSH+LT
+      27 => { pt(sp, 1, apply(0x10, u256.from64(b), pk(sp, 1))) }
+      // PUSH+GT
+      28 => { pt(sp, 1, apply(0x11, u256.from64(b), pk(sp, 1))) }
+      // PUSH+SLT
+      29 => { pt(sp, 1, apply(0x12, u256.from64(b), pk(sp, 1))) }
+      // PUSH+SGT
+      30 => { pt(sp, 1, apply(0x13, u256.from64(b), pk(sp, 1))) }
+      // PUSH+EQ
+      31 => { pt(sp, 1, apply(0x14, u256.from64(b), pk(sp, 1))) }
+      // PUSH+AND
+      32 => { pt(sp, 1, apply(0x16, u256.from64(b), pk(sp, 1))) }
+      // PUSH+OR
+      33 => { pt(sp, 1, apply(0x17, u256.from64(b), pk(sp, 1))) }
+      // PUSH+XOR
+      34 => { pt(sp, 1, apply(0x18, u256.from64(b), pk(sp, 1))) }
+      // PUSH+BYTE
+      35 => { pt(sp, 1, apply(0x1a, u256.from64(b), pk(sp, 1))) }
+      // PUSH+SHL
+      36 => { pt(sp, 1, apply(0x1b, u256.from64(b), pk(sp, 1))) }
+      // PUSH+SHR
+      37 => { pt(sp, 1, apply(0x1c, u256.from64(b), pk(sp, 1))) }
+      // PUSH+SAR
+      38 => { pt(sp, 1, apply(0x1d, u256.from64(b), pk(sp, 1))) }
+      // DUPn+ADD
+      39 => { pt(sp, 1, apply(0x01, pk(sp, u64.toUsize(a)), pk(sp, 1))) }
+      // DUPn+MUL
+      40 => { pt(sp, 1, apply(0x02, pk(sp, u64.toUsize(a)), pk(sp, 1))) }
+      // DUPn+SUB
+      41 => { pt(sp, 1, apply(0x03, pk(sp, u64.toUsize(a)), pk(sp, 1))) }
+      // DUPn+DIV
+      42 => { pt(sp, 1, apply(0x04, pk(sp, u64.toUsize(a)), pk(sp, 1))) }
+      // DUPn+SDIV
+      43 => { pt(sp, 1, apply(0x05, pk(sp, u64.toUsize(a)), pk(sp, 1))) }
+      // DUPn+MOD
+      44 => { pt(sp, 1, apply(0x06, pk(sp, u64.toUsize(a)), pk(sp, 1))) }
+      // DUPn+SMOD
+      45 => { pt(sp, 1, apply(0x07, pk(sp, u64.toUsize(a)), pk(sp, 1))) }
+      // DUPn+LT
+      46 => { pt(sp, 1, apply(0x10, pk(sp, u64.toUsize(a)), pk(sp, 1))) }
+      // DUPn+GT
+      47 => { pt(sp, 1, apply(0x11, pk(sp, u64.toUsize(a)), pk(sp, 1))) }
+      // DUPn+SLT
+      48 => { pt(sp, 1, apply(0x12, pk(sp, u64.toUsize(a)), pk(sp, 1))) }
+      // DUPn+SGT
+      49 => { pt(sp, 1, apply(0x13, pk(sp, u64.toUsize(a)), pk(sp, 1))) }
+      // DUPn+EQ
+      50 => { pt(sp, 1, apply(0x14, pk(sp, u64.toUsize(a)), pk(sp, 1))) }
+      // DUPn+AND
+      51 => { pt(sp, 1, apply(0x16, pk(sp, u64.toUsize(a)), pk(sp, 1))) }
+      // DUPn+OR
+      52 => { pt(sp, 1, apply(0x17, pk(sp, u64.toUsize(a)), pk(sp, 1))) }
+      // DUPn+XOR
+      53 => { pt(sp, 1, apply(0x18, pk(sp, u64.toUsize(a)), pk(sp, 1))) }
+      // DUPn+BYTE
+      54 => { pt(sp, 1, apply(0x1a, pk(sp, u64.toUsize(a)), pk(sp, 1))) }
+      // DUPn+SHL
+      55 => { pt(sp, 1, apply(0x1b, pk(sp, u64.toUsize(a)), pk(sp, 1))) }
+      // DUPn+SHR
+      56 => { pt(sp, 1, apply(0x1c, pk(sp, u64.toUsize(a)), pk(sp, 1))) }
+      // DUPn+SAR
+      57 => { pt(sp, 1, apply(0x1d, pk(sp, u64.toUsize(a)), pk(sp, 1))) }
+      // SWAPn+ADD
+      58 => { sp = bin(sp, apply(0x01, swapIn(sp, u64.toUsize(a)), pk(sp, 2))) }
+      // SWAPn+MUL
+      59 => { sp = bin(sp, apply(0x02, swapIn(sp, u64.toUsize(a)), pk(sp, 2))) }
+      // SWAPn+SUB
+      60 => { sp = bin(sp, apply(0x03, swapIn(sp, u64.toUsize(a)), pk(sp, 2))) }
+      // SWAPn+DIV
+      61 => { sp = bin(sp, apply(0x04, swapIn(sp, u64.toUsize(a)), pk(sp, 2))) }
+      // SWAPn+SDIV
+      62 => { sp = bin(sp, apply(0x05, swapIn(sp, u64.toUsize(a)), pk(sp, 2))) }
+      // SWAPn+MOD
+      63 => { sp = bin(sp, apply(0x06, swapIn(sp, u64.toUsize(a)), pk(sp, 2))) }
+      // SWAPn+SMOD
+      64 => { sp = bin(sp, apply(0x07, swapIn(sp, u64.toUsize(a)), pk(sp, 2))) }
+      // SWAPn+LT
+      65 => { sp = bin(sp, apply(0x10, swapIn(sp, u64.toUsize(a)), pk(sp, 2))) }
+      // SWAPn+GT
+      66 => { sp = bin(sp, apply(0x11, swapIn(sp, u64.toUsize(a)), pk(sp, 2))) }
+      // SWAPn+SLT
+      67 => { sp = bin(sp, apply(0x12, swapIn(sp, u64.toUsize(a)), pk(sp, 2))) }
+      // SWAPn+SGT
+      68 => { sp = bin(sp, apply(0x13, swapIn(sp, u64.toUsize(a)), pk(sp, 2))) }
+      // SWAPn+EQ
+      69 => { sp = bin(sp, apply(0x14, swapIn(sp, u64.toUsize(a)), pk(sp, 2))) }
+      // SWAPn+AND
+      70 => { sp = bin(sp, apply(0x16, swapIn(sp, u64.toUsize(a)), pk(sp, 2))) }
+      // SWAPn+OR
+      71 => { sp = bin(sp, apply(0x17, swapIn(sp, u64.toUsize(a)), pk(sp, 2))) }
+      // SWAPn+XOR
+      72 => { sp = bin(sp, apply(0x18, swapIn(sp, u64.toUsize(a)), pk(sp, 2))) }
+      // SWAPn+BYTE
+      73 => { sp = bin(sp, apply(0x1a, swapIn(sp, u64.toUsize(a)), pk(sp, 2))) }
+      // SWAPn+SHL
+      74 => { sp = bin(sp, apply(0x1b, swapIn(sp, u64.toUsize(a)), pk(sp, 2))) }
+      // SWAPn+SHR
+      75 => { sp = bin(sp, apply(0x1c, swapIn(sp, u64.toUsize(a)), pk(sp, 2))) }
+      // SWAPn+SAR
+      76 => { sp = bin(sp, apply(0x1d, swapIn(sp, u64.toUsize(a)), pk(sp, 2))) }
+      // PUSH+SWAP1+ADD
+      77 => { pt(sp, 1, apply(0x01, pk(sp, 1), u256.from64(b))) }
+      // PUSH+SWAP1+MUL
+      78 => { pt(sp, 1, apply(0x02, pk(sp, 1), u256.from64(b))) }
+      // PUSH+SWAP1+SUB
+      79 => { pt(sp, 1, apply(0x03, pk(sp, 1), u256.from64(b))) }
+      // PUSH+SWAP1+DIV
+      80 => { pt(sp, 1, apply(0x04, pk(sp, 1), u256.from64(b))) }
+      // PUSH+SWAP1+SDIV
+      81 => { pt(sp, 1, apply(0x05, pk(sp, 1), u256.from64(b))) }
+      // PUSH+SWAP1+MOD
+      82 => { pt(sp, 1, apply(0x06, pk(sp, 1), u256.from64(b))) }
+      // PUSH+SWAP1+SMOD
+      83 => { pt(sp, 1, apply(0x07, pk(sp, 1), u256.from64(b))) }
+      // PUSH+SWAP1+LT
+      84 => { pt(sp, 1, apply(0x10, pk(sp, 1), u256.from64(b))) }
+      // PUSH+SWAP1+GT
+      85 => { pt(sp, 1, apply(0x11, pk(sp, 1), u256.from64(b))) }
+      // PUSH+SWAP1+SLT
+      86 => { pt(sp, 1, apply(0x12, pk(sp, 1), u256.from64(b))) }
+      // PUSH+SWAP1+SGT
+      87 => { pt(sp, 1, apply(0x13, pk(sp, 1), u256.from64(b))) }
+      // PUSH+SWAP1+EQ
+      88 => { pt(sp, 1, apply(0x14, pk(sp, 1), u256.from64(b))) }
+      // PUSH+SWAP1+AND
+      89 => { pt(sp, 1, apply(0x16, pk(sp, 1), u256.from64(b))) }
+      // PUSH+SWAP1+OR
+      90 => { pt(sp, 1, apply(0x17, pk(sp, 1), u256.from64(b))) }
+      // PUSH+SWAP1+XOR
+      91 => { pt(sp, 1, apply(0x18, pk(sp, 1), u256.from64(b))) }
+      // PUSH+SWAP1+BYTE
+      92 => { pt(sp, 1, apply(0x1a, pk(sp, 1), u256.from64(b))) }
+      // PUSH+SWAP1+SHL
+      93 => { pt(sp, 1, apply(0x1b, pk(sp, 1), u256.from64(b))) }
+      // PUSH+SWAP1+SHR
+      94 => { pt(sp, 1, apply(0x1c, pk(sp, 1), u256.from64(b))) }
+      // PUSH+SWAP1+SAR
+      95 => { pt(sp, 1, apply(0x1d, pk(sp, 1), u256.from64(b))) }
+      // ADDMOD
+      96 => {
+        pt(sp, 3, u256.addmod(pk(sp, 1), pk(sp, 2), pk(sp, 3)))
+        sp = mv(sp, -2)
+      }
+      // MULMOD
+      97 => {
+        pt(sp, 3, u256.mulmod(pk(sp, 1), pk(sp, 2), pk(sp, 3)))
+        sp = mv(sp, -2)
+      }
+      // EXP
+      98 => {
+        let e = pk(sp, 2)
+        gas = gsub(gas, u64.toI64(u256.byteLen(e)) * expByte)
+        if gas < 0 { return FAIL }
+        sp = bin(sp, u256.exp(pk(sp, 1), e))
+      }
+      // SIGNEXTEND
+      99 => { sp = bin(sp, u256.opSignExtend(pk(sp, 1), pk(sp, 2))) }
+      // ISZERO
+      100 => { pt(sp, 1, u256.from64(b2u(u256.isZero(pk(sp, 1))))) }
+      // NOT
+      101 => { pt(sp, 1, u256.not(pk(sp, 1))) }
+      // CLZ
+      102 => { pt(sp, 1, u256.from64(u256.clz(pk(sp, 1)))) }
+      // POP
+      103 => { sp = mv(sp, -1) }
+      // MLOAD
+      104 => {
+        let o = pk(sp, 1)
+        gas = memWord(&mut f, gas, o)
+        if gas < 0 { return FAIL }
+        pt(sp, 1, u256.load32(off(f.mem, u64.toUsize(o.a))))
+      }
+      // MSTORE
+      105 => {
+        let o = pk(sp, 1)
+        gas = memWord(&mut f, gas, o)
+        if gas < 0 { return FAIL }
+        u256.store32(offm(f.mem, u64.toUsize(o.a)), pk(sp, 2))
+        sp = mv(sp, -2)
+      }
+      // MSTORE8
+      106 => {
+        let o = pk(sp, 1)
+        gas = memTouch(&mut f, gas, o, u256.from64(1))
+        if gas < 0 { return FAIL }
+        wb(f.mem, u64.toUsize(o.a), u64.wrappingToU8(pk(sp, 2).a))
+        sp = mv(sp, -2)
+      }
+      // JUMP with a target from the stack
+      107 => {
+        let dest = pk(sp, 1)
+        sp = mv(sp, -1)
+        if !u256.fits64(dest) || dest.a >= usize.toU64(n) { return FAIL }
+        let at = r32(map, u64.toUsize(dest.a))
+        if at == 0 { return FAIL }
+        ip = u32.toUsize(at)
+      }
+      // JUMPI with a target from the stack
+      108 => {
+        let dest = pk(sp, 1)
+        let take = !u256.isZero(pk(sp, 2))
+        sp = mv(sp, -2)
+        if take {
+          if !u256.fits64(dest) || dest.a >= usize.toU64(n) { return FAIL }
+          let at = r32(map, u64.toUsize(dest.a))
+          if at == 0 { return FAIL }
+          ip = u32.toUsize(at)
+        }
+      }
+      // PC
+      109 => { sp = push(sp, u256.from64(b)) }
+      // MSIZE
+      110 => { sp = push(sp, u256.from64(usize.toU64(f.memSize))) }
+      // GAS
+      111 => { sp = push(sp, u256.from64(i64.toU64(gas))) }
+      // PUSH0
+      112 => { sp = push(sp, u256.zero()) }
+      // DUPn
+      113 => { sp = push(sp, pk(sp, u64.toUsize(a))) }
+      // SWAPn
+      114 => {
+        let k = u64.toUsize(a) + 1
+        let top = pk(sp, 1)
+        pt(sp, 1, pk(sp, k))
+        pt(sp, k, top)
+      }
+      // BEGIN: check the block's stack bounds and charge its static gas.
+      115 => {
+        let depth = usize.toU64(depthOf(base, sp))
+        if depth < a || depth + shr(b, 20) > 1024 { return FAIL }
+        gas = gsub(gas, u64.toI64(b & 0xfffff))
+        if gas < 0 { return FAIL }
+      }
+      // PUSH with a 32-bit immediate
+      116 => { sp = push(sp, u256.from64(b)) }
+      // PUSH with a 64-bit immediate in the next word
+      117 => {
+        sp = push(sp, u256.from64(rw(items, ip)))
+        ip = up(ip, 1)
+      }
+      // PUSH with a 256-bit immediate in the next four words
+      118 => {
+        sp = push(sp, U256 { a: rw(items, ip), b: rw(items, up(ip, 1)), c: rw(items, up(ip, 2)), d: rw(items, up(ip, 3)) })
+        ip = up(ip, 4)
+      }
+      // POP run
+      119 => { sp = stackAt(base, dn(depthOf(base, sp), u64.toUsize(a))) }
+      // PUSH+JUMP to a resolved target
+      120 => { ip = u64.toUsize(b) }
+      // PUSH+JUMPI
+      121 => {
+        sp = mv(sp, -1)
+        if !u256.isZero(pk(sp, 0)) { ip = u64.toUsize(b) }
+      }
+      // ISZERO+PUSH+JUMPI
+      122 => {
+        sp = mv(sp, -1)
+        if u256.isZero(pk(sp, 0)) { ip = u64.toUsize(b) }
+      }
+      // LT+PUSH+JUMPI
+      123 => {
+        sp = mv(sp, -2)
+        if u256.lt(pk(sp, usize.wrappingSubtract(0, 1)), pk(sp, 0)) { ip = u64.toUsize(b) }
+      }
+      // GT+PUSH+JUMPI
+      124 => {
+        sp = mv(sp, -2)
+        if u256.lt(pk(sp, 0), pk(sp, usize.wrappingSubtract(0, 1))) { ip = u64.toUsize(b) }
+      }
+      // EQ+PUSH+JUMPI
+      125 => {
+        sp = mv(sp, -2)
+        if u256.eq(pk(sp, usize.wrappingSubtract(0, 1)), pk(sp, 0)) { ip = u64.toUsize(b) }
+      }
+      // PUSH20 mask + AND
+      126 => {
+        let x = pk(sp, 1)
+        pt(sp, 1, U256 { a: x.a, b: x.b, c: x.c & 0xffffffff, d: 0 })
+      }
+      // DUP2+MSTORE
+      127 => {
+        let o = pk(sp, 2)
+        gas = memWord(&mut f, gas, o)
+        if gas < 0 { return FAIL }
+        u256.store32(offm(f.mem, u64.toUsize(o.a)), pk(sp, 1))
+        sp = mv(sp, -1)
+      }
+      // PUSH+MLOAD
+      128 => {
+        gas = memWord(&mut f, gas, u256.from64(b))
+        if gas < 0 { return FAIL }
+        sp = push(sp, u256.load32(off(f.mem, u64.toUsize(b))))
+      }
+      // PUSH+MSTORE
+      129 => {
+        gas = memWord(&mut f, gas, u256.from64(b))
+        if gas < 0 { return FAIL }
+        u256.store32(offm(f.mem, u64.toUsize(b)), pk(sp, 1))
+        sp = mv(sp, -1)
+      }
+      // SWAPn+POP: the top replaces the word n below it.
+      130 => {
+        pt(sp, u64.toUsize(a) + 1, pk(sp, 1))
+        sp = mv(sp, -1)
+      }
+      // DUPn+ISZERO+PUSH+JUMPI: test a word in place.
+      133 => {
+        if u256.isZero(pk(sp, u64.toUsize(a))) { ip = u64.toUsize(b) }
+      }
+      // DUPn+DUPm
+      134 => {
+        sp = push(sp, pk(sp, u64.toUsize(a & 0xff)))
+        sp = push(sp, pk(sp, u64.toUsize(shr(a, 8))))
+      }
+      // SWAPn+SWAPm
+      135 => {
+        swapTop(sp, u64.toUsize(a & 0xff) + 1)
+        swapTop(sp, u64.toUsize(shr(a, 8)) + 1)
+      }
+      // Everything that touches the world, memory ranges or other frames: operand `a` is the
+      // opcode and `b` its code offset.
+      132 => {
+        f.sp = depthOf(base, sp)
+        f.gas = gas
+        let step = slowOp(&mut w, &mut f, a, b)
+        if step != CONTINUE { return step }
+        sp = stackAt(base, f.sp)
+        gas = f.gas
+      }
+      // An undefined opcode or an invalid static jump target (131)
+      _ => { return FAIL }
+    }
+  }
+  return FAIL
+}
 
 /// Runs one frame to completion.
 pub fn execute(w: &mut World, f: &mut Frame) -> Result {
   let n = f.codeLen
   if n == 0 { return Result { status: 1, gas: f.gas, out: noBytes() } }
-  let code = f.code
-  let fork = w.fork
-  let tab = opTable(fork)
-  let st = f.stack
   let mut mh = memBuf(f.depth)
   f.mem = mr(&mut mh).p
   f.memSize = 0
   f.ret = emptyBytes()
   f.retLen = 0
   f.sp = 0
-  let mut gas = f.gas
-  let mut sp: usize = 0
-  let mut pc: usize = 0
-  let mut ip: usize = 0
-  let mut tier1 = false
-  let mut items: [*]const u64 = manyOf<u64>(emptyBytes())
-  let mut map: [*]const u32 = manyOf<u32>(emptyBytes())
-  let mut localHeat: u64 = 0
-  let mut proven: [usize; 16] = [0; 16]
   let canSchedule = n <= MAX_SCHEDULED && w.tier != state.TIER_FORCE0
-  let threshold: u64 = if w.tier == state.TIER_FORCE1 { 0 } else { usize.toU64(n / 512) }
+  // Compiling costs time in proportion to the code size, so code earns a schedule only after
+  // enough calls (two units each) and taken jumps (one unit each).
+  let threshold: u64 = if w.tier == state.TIER_FORCE1 { 0 } else { usize.toU64(n / 4) }
+  let mut step = SWITCH
+  let mut scheduled = false
   if canSchedule {
-    let mut hasSchedule = false
     let mut heat: u64 = 0
     if !Pointer.isNull(f.owner) {
       let mut oh = nn(f.owner)
       let o = mr(&mut oh)
-      hasSchedule = !Pointer.isNull(o.schedule)
-      heat = o.heat
+      scheduled = !Pointer.isNull(o.schedule)
+      if !scheduled {
+        o.heat = o.heat + 2
+        heat = o.heat
+      }
     }
-    if hasSchedule || heat >= threshold {
-      let mut sh = adopt(&mut w, &mut f)
-      let s = mr(&mut sh)
-      items = s.items
-      map = s.map
-      tier1 = true
-      ip = 1
-    } else {
-      localHeat = warmUp(&mut f, localHeat, 2)
+    if scheduled || heat >= threshold || threshold == 0 {
+      f.sched = adopt(&mut w, &mut f)
+      f.resume = 1
+      scheduled = true
     }
   }
-  while true {
-    let mut h: u64 = 0
-    let mut a: u64 = 0
-    let mut b: u64 = 0
-    if tier1 {
-      let it = rw(items, ip)
-      ip = up(ip, 1)
-      h = it & 0xffff
-      a = shr(it, 16) & 0xffff
-      b = shr(it, 32)
-    } else {
-      if pc >= n { return Result { status: 1, gas: gas, out: noBytes() } }
-      h = u8.toU64(rb(code, pc))
-      let o = info(tab, u64.toUsize(h))
-      if u64.wrappingSubtract(usize.toU64(sp), u16.toU64(o.need)) > u16.toU64(o.span) { return failed() }
-      gas = gsub(gas, u16.toI64(o.cost))
-      if gas < 0 { return failed() }
-      b = usize.toU64(pc)
-      pc = up(pc, 1)
-    }
-    match h {
-      // STOP
-      0x00 => { return Result { status: 1, gas: gas, out: noBytes() } }
-      // ADD
-      0x01 => {
-        sp = dn(sp, 1)
-        ss(st, dn(sp, 1), u256.add(sg(st, sp), sg(st, dn(sp, 1))))
-      }
-      // MUL
-      0x02 => {
-        sp = dn(sp, 1)
-        ss(st, dn(sp, 1), u256.mul(sg(st, sp), sg(st, dn(sp, 1))))
-      }
-      // SUB
-      0x03 => {
-        sp = dn(sp, 1)
-        ss(st, dn(sp, 1), u256.sub(sg(st, sp), sg(st, dn(sp, 1))))
-      }
-      // DIV
-      0x04 => {
-        sp = dn(sp, 1)
-        ss(st, dn(sp, 1), u256.divide(sg(st, sp), sg(st, dn(sp, 1)), false))
-      }
-      // SDIV
-      0x05 => {
-        sp = dn(sp, 1)
-        ss(st, dn(sp, 1), u256.sdivide(sg(st, sp), sg(st, dn(sp, 1)), false))
-      }
-      // MOD
-      0x06 => {
-        sp = dn(sp, 1)
-        ss(st, dn(sp, 1), u256.divide(sg(st, sp), sg(st, dn(sp, 1)), true))
-      }
-      // SMOD
-      0x07 => {
-        sp = dn(sp, 1)
-        ss(st, dn(sp, 1), u256.sdivide(sg(st, sp), sg(st, dn(sp, 1)), true))
-      }
-      // ADDMOD
-      0x08 => {
-        sp = dn(sp, 2)
-        ss(st, dn(sp, 1), u256.addmod(sg(st, up(sp, 1)), sg(st, sp), sg(st, dn(sp, 1))))
-      }
-      // MULMOD
-      0x09 => {
-        sp = dn(sp, 2)
-        ss(st, dn(sp, 1), u256.mulmod(sg(st, up(sp, 1)), sg(st, sp), sg(st, dn(sp, 1))))
-      }
-      // EXP
-      0x0a => {
-        sp = dn(sp, 1)
-        let e = sg(st, dn(sp, 1))
-        let perByte: i64 = if fork >= state.SPURIOUS { 50 } else { 10 }
-        gas = gsub(gas, u64.toI64(u256.byteLen(e)) * perByte)
-        if gas < 0 { return failed() }
-        ss(st, dn(sp, 1), u256.exp(sg(st, sp), e))
-      }
-      // SIGNEXTEND
-      0x0b => {
-        sp = dn(sp, 1)
-        ss(st, dn(sp, 1), u256.opSignExtend(sg(st, sp), sg(st, dn(sp, 1))))
-      }
-      // LT
-      0x10 => {
-        sp = dn(sp, 1)
-        ss(st, dn(sp, 1), u256.from64(b2u(u256.lt(sg(st, sp), sg(st, dn(sp, 1))))))
-      }
-      // GT
-      0x11 => {
-        sp = dn(sp, 1)
-        ss(st, dn(sp, 1), u256.from64(b2u(u256.gt(sg(st, sp), sg(st, dn(sp, 1))))))
-      }
-      // SLT
-      0x12 => {
-        sp = dn(sp, 1)
-        ss(st, dn(sp, 1), u256.from64(b2u(u256.slt(sg(st, sp), sg(st, dn(sp, 1))))))
-      }
-      // SGT
-      0x13 => {
-        sp = dn(sp, 1)
-        ss(st, dn(sp, 1), u256.from64(b2u(u256.slt(sg(st, dn(sp, 1)), sg(st, sp)))))
-      }
-      // EQ
-      0x14 => {
-        sp = dn(sp, 1)
-        ss(st, dn(sp, 1), u256.from64(b2u(u256.eq(sg(st, sp), sg(st, dn(sp, 1))))))
-      }
-      // ISZERO
-      0x15 => { ss(st, dn(sp, 1), u256.from64(b2u(u256.isZero(sg(st, dn(sp, 1)))))) }
-      // AND
-      0x16 => {
-        sp = dn(sp, 1)
-        ss(st, dn(sp, 1), u256.and(sg(st, sp), sg(st, dn(sp, 1))))
-      }
-      // OR
-      0x17 => {
-        sp = dn(sp, 1)
-        ss(st, dn(sp, 1), u256.or(sg(st, sp), sg(st, dn(sp, 1))))
-      }
-      // XOR
-      0x18 => {
-        sp = dn(sp, 1)
-        ss(st, dn(sp, 1), u256.xor(sg(st, sp), sg(st, dn(sp, 1))))
-      }
-      // NOT
-      0x19 => { ss(st, dn(sp, 1), u256.not(sg(st, dn(sp, 1)))) }
-      // BYTE
-      0x1a => {
-        sp = dn(sp, 1)
-        ss(st, dn(sp, 1), u256.opByte(sg(st, sp), sg(st, dn(sp, 1))))
-      }
-      // SHL
-      0x1b => {
-        sp = dn(sp, 1)
-        ss(st, dn(sp, 1), u256.opShl(sg(st, sp), sg(st, dn(sp, 1))))
-      }
-      // SHR
-      0x1c => {
-        sp = dn(sp, 1)
-        ss(st, dn(sp, 1), u256.opShr(sg(st, sp), sg(st, dn(sp, 1))))
-      }
-      // SAR
-      0x1d => {
-        sp = dn(sp, 1)
-        ss(st, dn(sp, 1), u256.opSar(sg(st, sp), sg(st, dn(sp, 1))))
-      }
-      // CLZ
-      0x1e => { ss(st, dn(sp, 1), u256.from64(u256.clz(sg(st, dn(sp, 1))))) }
-      // POP
-      0x50 => { sp = dn(sp, 1) }
-      // MLOAD
-      0x51 => {
-        let o = sg(st, dn(sp, 1))
-        gas = memWord(&mut f, gas, o)
-        if gas < 0 { return failed() }
-        ss(st, dn(sp, 1), u256.load32(off(f.mem, u64.toUsize(o.a))))
-      }
-      // MSTORE
-      0x52 => {
-        let o = sg(st, dn(sp, 1))
-        gas = memWord(&mut f, gas, o)
-        if gas < 0 { return failed() }
-        u256.store32(offm(f.mem, u64.toUsize(o.a)), sg(st, dn(sp, 2)))
-        sp = dn(sp, 2)
-      }
-      // MSTORE8
-      0x53 => {
-        let o = sg(st, dn(sp, 1))
-        gas = memTouch(&mut f, gas, o, u256.from64(1))
-        if gas < 0 { return failed() }
-        wb(f.mem, u64.toUsize(o.a), u64.wrappingToU8(sg(st, dn(sp, 2)).a))
-        sp = dn(sp, 2)
-      }
-      // JUMP, JUMPI
-      0x56 | 0x57 => {
-        let dest = sg(st, dn(sp, 1))
-        let mut take = true
-        if h == 0x57 {
-          take = !u256.isZero(sg(st, dn(sp, 2)))
-          sp = dn(sp, 2)
-        } else {
-          sp = dn(sp, 1)
-        }
-        if take {
-          if !u256.fits64(dest) || dest.a >= usize.toU64(n) { return failed() }
-          let to = u64.toUsize(dest.a)
-          if tier1 {
-            let at = r32(map, to)
-            if at == UNSEEN { return failed() }
-            ip = u32.toUsize(at)
-          } else {
-            if rb(code, to) != 0x5b { return failed() }
-            if proven[to & 15] != to + 1 {
-              if !isJumpdest(code, to) { return failed() }
-              proven[to & 15] = to + 1
-            }
-            pc = to
-            if canSchedule { localHeat = warmUp(&mut f, localHeat, 1) }
-            if canSchedule && localHeat >= threshold {
-              // The code is hot. Compile it and continue this frame in Tier 1 at the target.
-              let mut sh = adopt(&mut w, &mut f)
-              let s = mr(&mut sh)
-              items = s.items
-              map = s.map
-              let at = r32(map, to)
-              if at == UNSEEN { return failed() }
-              tier1 = true
-              ip = u32.toUsize(at)
-            }
-          }
-        }
-      }
-      // PC
-      0x58 => {
-        ss(st, sp, u256.from64(b))
-        sp = up(sp, 1)
-      }
-      // MSIZE
-      0x59 => {
-        ss(st, sp, u256.from64(usize.toU64(f.memSize)))
-        sp = up(sp, 1)
-      }
-      // GAS
-      0x5a => {
-        ss(st, sp, u256.from64(i64.toU64(gas)))
-        sp = up(sp, 1)
-      }
-      // JUMPDEST
-      0x5b => {}
-      // PUSH0
-      0x5f => {
-        ss(st, sp, u256.zero())
-        sp = up(sp, 1)
-      }
-      // PUSH1..PUSH32 (Tier 0 only)
-      0x60..=0x7f => {
-        let len = u64.toUsize(h - 0x5f)
-        ss(st, sp, immediate(code, n, pc, len))
-        sp = up(sp, 1)
-        pc = up(pc, len)
-      }
-      // DUP1..DUP16
-      0x80..=0x8f => {
-        ss(st, sp, sg(st, dn(sp, u64.toUsize(h - 0x7f))))
-        sp = up(sp, 1)
-      }
-      // SWAP1..SWAP16
-      0x90..=0x9f => {
-        let k = dn(dn(sp, 1), u64.toUsize(h - 0x8f))
-        let top = sg(st, dn(sp, 1))
-        ss(st, dn(sp, 1), sg(st, k))
-        ss(st, k, top)
-      }
-      // BEGIN: check the block's stack bounds and charge its static gas.
-      256 => {
-        if usize.toU64(sp) < a || usize.toU64(sp) + shr(b, 20) > 1024 { return failed() }
-        gas = gsub(gas, u64.toI64(b & 0xfffff))
-        if gas < 0 { return failed() }
-      }
-      // PUSH with a 32-bit immediate
-      257 => {
-        ss(st, sp, u256.from64(b))
-        sp = up(sp, 1)
-      }
-      // PUSH with a 64-bit immediate in the next word
-      258 => {
-        ss(st, sp, u256.from64(rw(items, ip)))
-        ip = up(ip, 1)
-        sp = up(sp, 1)
-      }
-      // PUSH with a 256-bit immediate in the next four words
-      259 => {
-        ss(st, sp, U256 { a: rw(items, ip), b: rw(items, up(ip, 1)), c: rw(items, up(ip, 2)), d: rw(items, up(ip, 3)) })
-        ip = up(ip, 4)
-        sp = up(sp, 1)
-      }
-      // POP run
-      260 => { sp = dn(sp, u64.toUsize(a)) }
-      // PUSH+JUMP to a resolved target
-      261 => { ip = u64.toUsize(b) }
-      // PUSH+JUMPI
-      262 => {
-        sp = dn(sp, 1)
-        if !u256.isZero(sg(st, sp)) { ip = u64.toUsize(b) }
-      }
-      // ISZERO+PUSH+JUMPI
-      263 => {
-        sp = dn(sp, 1)
-        if u256.isZero(sg(st, sp)) { ip = u64.toUsize(b) }
-      }
-      // LT+PUSH+JUMPI
-      264 => {
-        sp = dn(sp, 2)
-        if u256.lt(sg(st, up(sp, 1)), sg(st, sp)) { ip = u64.toUsize(b) }
-      }
-      // GT+PUSH+JUMPI
-      265 => {
-        sp = dn(sp, 2)
-        if u256.gt(sg(st, up(sp, 1)), sg(st, sp)) { ip = u64.toUsize(b) }
-      }
-      // EQ+PUSH+JUMPI
-      266 => {
-        sp = dn(sp, 2)
-        if u256.eq(sg(st, up(sp, 1)), sg(st, sp)) { ip = u64.toUsize(b) }
-      }
-      // PUSH20 mask + AND
-      267 => {
-        let x = sg(st, dn(sp, 1))
-        ss(st, dn(sp, 1), U256 { a: x.a, b: x.b, c: x.c & 0xffffffff, d: 0 })
-      }
-      // DUP2+MSTORE
-      268 => {
-        let o = sg(st, dn(sp, 2))
-        gas = memWord(&mut f, gas, o)
-        if gas < 0 { return failed() }
-        u256.store32(offm(f.mem, u64.toUsize(o.a)), sg(st, dn(sp, 1)))
-        sp = dn(sp, 1)
-      }
-      // PUSH+MLOAD
-      269 => {
-        gas = memWord(&mut f, gas, u256.from64(b))
-        if gas < 0 { return failed() }
-        ss(st, sp, u256.load32(off(f.mem, u64.toUsize(b))))
-        sp = up(sp, 1)
-      }
-      // PUSH+MSTORE
-      270 => {
-        gas = memWord(&mut f, gas, u256.from64(b))
-        if gas < 0 { return failed() }
-        sp = dn(sp, 1)
-        u256.store32(offm(f.mem, u64.toUsize(b)), sg(st, sp))
-      }
-      // SWAP1+POP
-      271 => {
-        sp = dn(sp, 1)
-        ss(st, dn(sp, 1), sg(st, sp))
-      }
-      // An undefined opcode or an invalid static jump target
-      272 => { return failed() }
-      // PUSH+ADD
-      273 => { ss(st, dn(sp, 1), u256.add(u256.from64(b), sg(st, dn(sp, 1)))) }
-      // PUSH+SUB
-      274 => { ss(st, dn(sp, 1), u256.sub(u256.from64(b), sg(st, dn(sp, 1)))) }
-      // PUSH+MUL
-      275 => { ss(st, dn(sp, 1), u256.mul(u256.from64(b), sg(st, dn(sp, 1)))) }
-      // PUSH+AND
-      276 => { ss(st, dn(sp, 1), u256.from64(b & sg(st, dn(sp, 1)).a)) }
-      // PUSH+OR
-      277 => {
-        let x = sg(st, dn(sp, 1))
-        ss(st, dn(sp, 1), U256 { a: x.a | b, b: x.b, c: x.c, d: x.d })
-      }
-      // PUSH+SHL
-      278 => { ss(st, dn(sp, 1), u256.opShl(u256.from64(b), sg(st, dn(sp, 1)))) }
-      // PUSH+SHR
-      279 => { ss(st, dn(sp, 1), u256.opShr(u256.from64(b), sg(st, dn(sp, 1)))) }
-      // PUSH+LT
-      280 => { ss(st, dn(sp, 1), u256.from64(b2u(u256.lt(u256.from64(b), sg(st, dn(sp, 1)))))) }
-      // PUSH+GT
-      281 => { ss(st, dn(sp, 1), u256.from64(b2u(u256.gt(u256.from64(b), sg(st, dn(sp, 1)))))) }
-      // PUSH+EQ
-      282 => { ss(st, dn(sp, 1), u256.from64(b2u(u256.eq(u256.from64(b), sg(st, dn(sp, 1)))))) }
-      // PUSH+DIV
-      283 => { ss(st, dn(sp, 1), u256.divide(u256.from64(b), sg(st, dn(sp, 1)), false)) }
-      // Everything that touches the world, memory ranges or other frames.
-      _ => {
-        f.sp = sp
-        f.gas = gas
-        let step = slowOp(&mut w, &mut f, h, b)
-        if step != CONTINUE {
-          if step == HALT { return Result { status: f.status, gas: f.gas, out: f.out } }
-          return failed()
-        }
-        sp = f.sp
-        gas = f.gas
-      }
-    }
+  if !scheduled { step = runT0(&mut w, &mut f, canSchedule, threshold) }
+  if step == SWITCH {
+    let mut sh = nn(f.sched)
+    let s = mr(&mut sh)
+    step = runT1(&mut w, &mut f, s.items, s.map)
   }
+  if step == HALT { return Result { status: f.status, gas: f.gas, out: f.out } }
   return failed()
 }
 
