@@ -1,0 +1,6 @@
+build/
+.silk/
+*.o
+*.a
+*.profraw
+*.profdata
