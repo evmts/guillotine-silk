@@ -270,3 +270,91 @@ test fn journalRevertsStorageAndWarmth() {
   freeWorld(world)
   if !restored { Intrinsic.trap("journal revert") }
 }
+
+test fn stackPeaksAndDeepUnderflow() {
+  let mut out = u256.zero()
+  let mut code: [u8; 1026] = [0x5f; 1026]
+  code[1024] = 0x80
+  code[1025] = 0x50
+  if runAll(&code, &mut out).status != 0 { Intrinsic.trap("transient peak") }
+  let pops: [u8; 65536] = [0x50; 65536]
+  if runAll(&pops, &mut out).status != 0 { Intrinsic.trap("oversized code fallback") }
+  let deep: [u8; 49152] = [0x50; 49152]
+  if runAll(&deep, &mut out).status != 0 { Intrinsic.trap("saturated need") }
+}
+
+test fn numericFusionsRespectOperands() {
+  let mut out = u256.zero()
+  let mut code: [u8; 13] = [0x60, 3, 0x60, 7, 0x80, 0x91, 2, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3]
+  if runAll(&code, &mut out).status != 1 || out.a != 21 { Intrinsic.trap("dup swap mul") }
+  code[6] = 1
+  if runAll(&code, &mut out).status != 1 || out.a != 10 { Intrinsic.trap("dup swap add") }
+  let div: [u8; 12] = [0x5f, 0x19, 0x60, 7, 0x90, 4, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3]
+  if runAll(&div, &mut out).status != 1 || !u256.eq(out, u256.divide(max(), u256.from64(7), false)) { Intrinsic.trap("prepared divisor") }
+  let guard: [u8; 18] = [0x60, 3, 0x60, 7, 0x80, 0x82, 0x10, 0x60, 11, 0x57, 0xfe, 0x5b, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3]
+  if runAll(&guard, &mut out).status != 1 || out.a != 7 { Intrinsic.trap("dup dup guard") }
+}
+
+test fn fusedLoadsExpandFullWord() {
+  let mut out = u256.zero()
+  let sar: [u8; 19] = [0x60, 0x80, 0x60, 1, 0x53, 0x5f, 0x60, 1, 0x01, 0x51, 0x60, 255, 0x1d, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3]
+  if runAll(&sar, &mut out).status != 1 || !u256.eq(out, max()) { Intrinsic.trap("signed load") }
+  let indexed: [u8; 17] = [0x60, 9, 0x60, 6, 0x52, 0x60, 3, 0x80, 1, 0x51, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3, 0]
+  if runAll(&indexed, &mut out).status != 1 || out.a != 9 { Intrinsic.trap("indexed load") }
+}
+
+test fn memoSurvivesGrowthCollisionAndRevert() {
+  setup()
+  let world = newWorld(state.OSAKA, state.TIER_ADAPTIVE)
+  let mut wh = world
+  let w = mr(&mut wh)
+  let mut ah = account(&mut w, u256.from64(7))
+  let mut bh = account(&mut w, u256.from64(8))
+  let a = mr(&mut ah)
+  let b = mr(&mut bh)
+  let mut sh = slot(&mut w, &mut a, u256.from64(7))
+  let s = mr(&mut sh)
+  s.v = u256.from64(42)
+  state.saveU256(&mut w, &mut s.v)
+  s.v = u256.zero()
+  let mut i: u64 = 0
+  while i < 1000 {
+    drop slot(&mut w, &mut a, u256.from64(i))
+    i = i + 1
+  }
+  let mut other = slot(&mut w, &mut b, u256.from64(8))
+  if !u256.isZero(mr(&mut other).v) { Intrinsic.trap("memo alias") }
+  state.revert(&mut w, 0)
+  let mut restored = slot(&mut w, &mut a, u256.from64(7))
+  if mr(&mut restored).v.a != 42 { Intrinsic.trap("memo revert") }
+  freeWorld(world)
+}
+
+test fn sparseVisitsPromoteAndRespectFork() {
+  setup()
+  let world = newWorld(state.OSAKA, state.TIER_ADAPTIVE)
+  let mut wh = world
+  let w = mr(&mut wh)
+  let addr = u256.from64(0x1000)
+  let mut ah = account(&mut w, addr)
+  let a = mr(&mut ah)
+  let code: [u8; 11] = [0x5b, 0x5b, 0x5b, 0x5b, 0x5b, 0x5b, 0x5b, 0x5b, 0x5b, 0x5f, 0]
+  a.code = ptrOf(&code)
+  a.codeLen = code.length
+  let mut i: usize = 0
+  while i < 4 {
+    let mut f = newFrame(account(&mut w, addr))
+    f.gas = 100
+    let r = invoke(&mut w, &mut f, addr, 0xf1)
+    if r.status != 1 || r.gas != 89 { Intrinsic.trap("fallthrough promotion") }
+    let mut sh = base.nn(a.schedule)
+    let scheduled = mr(&mut sh).entry != 0
+    if scheduled != (i >= 2) { Intrinsic.trap("third visit") }
+    i = i + 1
+  }
+  w.fork = state.LONDON
+  let mut legacy = newFrame(account(&mut w, addr))
+  legacy.gas = 100
+  if invoke(&mut w, &mut legacy, addr, 0xf1).status != 0 { Intrinsic.trap("cached PUSH0 before Shanghai") }
+  freeWorld(world)
+}

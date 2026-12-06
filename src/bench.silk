@@ -16,8 +16,9 @@ import state
 import analysis { compile, MAX_SCHEDULED }
 import json
 import tx { initAccount, prepare, floorGas }
-import vm { Frame, Result, newFrame, invoke }
-import fmt { newOut, put, putBytes, putU64, putHex, flush, parseInt }
+import observe
+import vm { Frame, Result, newFrame, invokeMode }
+import fmt { newOut, put, putEscaped, putU64, putHex, flush, parseInt }
 
 /// Loads the workload's block, accounts and transaction into `w` and fills the top-level frame.
 /// With a cache world, accounts inherit its schedules and heat.
@@ -49,8 +50,10 @@ fn setup(w: &mut World, root: ?*mut J, cache: ?*mut World, f: &mut Frame) -> () 
       let mut ch = nn(cache)
       let mut sh = account(mr(&mut ch), addr)
       let src = mr(&mut sh)
-      dst.schedule = src.schedule
-      dst.heat = src.heat
+      if w.fork == mr(&mut ch).fork && dst.codeLen == src.codeLen && u256.eq(dst.codeHash, codeHash(&mut src)) {
+        dst.schedule = src.schedule
+        dst.heat = src.heat
+      }
     }
   }
   let to = json.num(json.get(txn, b"to"))
@@ -67,12 +70,12 @@ fn setup(w: &mut World, root: ?*mut J, cache: ?*mut World, f: &mut Frame) -> () 
 
 /// Executes the prepared call and settles refunds and the calldata floor. The result's gas is
 /// what the transaction leaves of `limit`.
-fn call(w: &mut World, f: &mut Frame, limit: i64) -> Result {
+fn call(static observed: bool, w: &mut World, f: &mut Frame, limit: i64) -> Result {
   if f.gas < 0 { return Result { status: 0, gas: 0, out: noBytes() } }
   let mut th = f.me
   let target = mr(&mut th).addr
   let input = Bytes { p: f.input, n: f.inputLen }
-  let mut r = invoke(&mut w, &mut f, target, 0xf1)
+  let mut r = invokeMode(observed, &mut w, &mut f, target, 0xf1)
   let mut used = limit - r.gas
   let cap = used / 5
   let refunded: i64 = if w.refund < cap { w.refund } else { cap }
@@ -99,7 +102,7 @@ fn scheduleAll(w: &mut World) -> () {
       let mut ah = nn(cur)
       let a = mr(&mut ah)
       cur = a.next
-      if a.heat != 0 && Pointer.isNull(a.schedule) && a.codeLen != 0 && a.codeLen <= MAX_SCHEDULED {
+      if a.heat != 0 && a.codeLen != 0 && a.codeLen <= MAX_SCHEDULED {
         a.schedule = compile(&mut w.arena, a.code, a.codeLen, w.fork)
       }
     }
@@ -111,6 +114,9 @@ pub fn benchMain() -> i32 {
   let argc = unsafe h_argc()
   let mut path: [*]const u8 = base.emptyBytes()
   let mut hasPath = false
+  let mut tracing = false
+  let mut profile = false
+  let mut output: [*]const u8 = base.emptyBytes()
   let mut cold = false
   let mut min: i64 = 15
   let mut max: i64 = 200
@@ -124,6 +130,11 @@ pub fn benchMain() -> i32 {
     if cstrEq(k, b"--workload") {
       path = v
       hasPath = true
+    } else if cstrEq(k, b"--trace") || cstrEq(k, b"--trace-profile") {
+      if tracing { return 2 }
+      tracing = true
+      profile = cstrEq(k, b"--trace-profile")
+      output = v
     } else if cstrEq(k, b"--engine") {
       if !cstrEq(v, b"guillotine-silk") { return 2 }
     } else if cstrEq(k, b"--mode") {
@@ -172,14 +183,51 @@ pub fn benchMain() -> i32 {
     return 2
   }
   let limit = u64.toI64(json.num(json.get(json.get(root, b"tx"), b"gas_limit")).a)
+  if tracing && !profile { tier = state.TIER_FORCE0 }
   let cacheWorld = newWorld(fork, tier)
   let mut cacheH = cacheWorld
   let cache = mr(&mut cacheH)
   let mut first = newFrame(account(&mut cache, u256.zero()))
   setup(&mut cache, root, Pointer.null<World>(), &mut first)
-  let reference = call(&mut cache, &mut first, limit)
+  if tracing && !profile {
+    if !observe.start(output, false) { return 1 }
+    let r = call(true, &mut cache, &mut first, limit)
+    return observe.finish(name, cold, r.status == 1, i64.toU64(limit - r.gas), r.out, 0)
+  }
+  let reference = call(false, &mut cache, &mut first, limit)
   // Warm runs keep schedules across samples, as a node keeps analysed code across blocks.
-  if tier != state.TIER_FORCE0 { scheduleAll(&mut cache) }
+  if !cold && tier != state.TIER_FORCE0 { scheduleAll(&mut cache) }
+  let shared: ?*mut World = if cold { Pointer.null<World>() } else { cacheWorld }
+  if profile {
+    // Time exactly the same specialization as a benchmark sample. Fresh
+    // worlds isolate storage, refunds and schedule heat between replays.
+    let mut wall: u64 = 0
+    let mut pass: usize = 0
+    while pass < 3 {
+      let world = newWorld(fork, if pass == 2 { state.TIER_FORCE0 } else { tier })
+      let mut wh = world
+      let w = mr(&mut wh)
+      let mut f = newFrame(account(&mut w, u256.zero()))
+      setup(&mut w, root, shared, &mut f)
+      let mut r = reference
+      if pass == 0 {
+        let start = unsafe h_now_ns()
+        r = call(false, &mut w, &mut f, limit)
+        wall = unsafe h_now_ns() - start
+        if !observe.start(output, true) { return 1 }
+      } else {
+        if pass == 2 { observe.rawPass() }
+        r = call(true, &mut w, &mut f, limit)
+      }
+      if !sameResult(&r, &reference) {
+        base.err(b"inconsistent profile replay\n")
+        return 1
+      }
+      freeWorld(world)
+      pass = pass + 1
+    }
+    return observe.finish(name, cold, reference.status == 1, i64.toU64(limit - reference.gas), reference.out, wall)
+  }
   let samples = manyOf<u64>(unsafe h_alloc(i64.toUsize(max) * 8 + 8))
   let mut n: usize = 0
   let mut total: u64 = 0
@@ -189,10 +237,9 @@ pub fn benchMain() -> i32 {
     let mut wh = world
     let w = mr(&mut wh)
     let mut f = newFrame(account(&mut w, u256.zero()))
-    let shared: ?*mut World = if cold { Pointer.null<World>() } else { cacheWorld }
     setup(&mut w, root, shared, &mut f)
     let start = unsafe h_now_ns()
-    let r = call(&mut w, &mut f, limit)
+    let r = call(false, &mut w, &mut f, limit)
     let took = unsafe h_now_ns() - start
     if !sameResult(&r, &reference) {
       base.err(b"inconsistent execution\n")
@@ -211,7 +258,7 @@ pub fn benchMain() -> i32 {
   let median = (rw(samples, n / 2) + rw(samples, (n - 1) / 2)) / 2
   let mut o = newOut()
   put(&mut o, b"{\"status\":\"ok\",\"engine\":\"guillotine-silk\",\"workload\":\"")
-  putBytes(&mut o, name)
+  putEscaped(&mut o, name)
   put(&mut o, b"\",\"mode\":\"")
   if cold { put(&mut o, b"cold") } else { put(&mut o, b"warm") }
   put(&mut o, b"\",\"success\":")

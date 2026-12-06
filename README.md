@@ -1,5 +1,7 @@
 # guillotine-silk
 
+> **guillotine-silk passes 100% of the official Ethereum state tests** (66,652/66,652 EEST v21.0.3, Frontier–Osaka). Its primary purpose is to serve as a cross-language testbed for improving the official [Zig Guillotine EVM](https://github.com/evmts/guillotine). Everyone is welcome to fork it.
+
 A two-tier Ethereum Virtual Machine interpreter written in [Silk](https://github.com/silk-lang/silk),
 after the Zig [Guillotine](https://github.com/evmts/guillotine) design. It covers Frontier through
 Osaka, including every precompile from `0x01` to `0x11` and P256VERIFY at `0x100`.
@@ -12,11 +14,14 @@ compiled or tested on a developer machine.
 | Check | Result |
 | --- | --- |
 | `silk check`, `silk build --release` | no errors, no warnings |
-| `silk test --root src/tests.silk` | 19 / 19 |
+| `silk test --root src/tests.silk` | 24 / 24 |
 | EEST `tests@v21.0.3` state tests, adaptive tiers | **66,652 / 66,652** |
 | EEST, forced Tier 0 (`--tier 0`) | **66,652 / 66,652** |
 | EEST, forced Tier 1 (`--tier 1`) | **66,652 / 66,652** |
 | 45 cross-EVM workloads against Zig `guillotine-compare`, cold and warm | **90 / 90** identical `success`, `gas_used`, `output_hex` |
+
+The trace checks matched 90 profile outcomes against Zig and five complete opcode streams
+against the C peer, including nested calls and reverts.
 
 The EEST runner fails on any state-root, log-hash or exception mismatch, on a fixture it cannot
 parse, and on an empty selection. A negative control (warm `SLOAD` charged 101 gas in place of 100)
@@ -30,18 +35,20 @@ fails 1,619 cases, so a pass is evidence.
 
 ## Performance
 
-Median time per transaction relative to the Zig reference runner, same container, 15 samples
-(lower is better; 1.00 is a tie). [BENCHMARKS.md](BENCHMARKS.md) has every row and the method.
+Two Cloudflare runs compared all 45 workloads against Zig and the previous Silk revision
+(`ce34d9a0`). Each row uses 15 samples. Values are geometric means of reference time divided
+by Silk time, so higher is faster.
 
-```
-                      silk / zig time        speedup over the first
-                      median   geomean       parity build (median)
-  cold  (45 rows)      1.12     1.00               1.29x
-  warm  (45 rows)      1.24     1.04               1.16x
-```
+| Run and mode | Speed vs Zig | Wins vs Zig | Speed vs previous Silk | Wins vs previous Silk |
+| --- | ---: | ---: | ---: | ---: |
+| A cold | 1.077× | 18/45 | 0.990× | 16/45 |
+| A warm | 0.870× | 12/45 | 0.844× | 16/45 |
+| B cold | 1.023× | 22/45 | 0.992× | 23/45 |
+| B warm | 0.987× | 15/45 | 1.063× | 22/45 |
 
-Silk is faster than Zig on 19 cold rows and 14 warm rows. Zig is 1.5 to 3.3 times faster on the
-tight arithmetic loops (`factorial`, `fibonacci`, `loop_arithmetic`).
+All three arithmetic loops improved over the previous Silk build in both runs.
+The suite results varied across containers. [BENCHMARKS.md](BENCHMARKS.md) includes the full
+paired timings and regressions.
 
 ## Design
 
@@ -50,30 +57,31 @@ tight arithmetic loops (`factorial`, `fibonacci`, `loop_arithmetic`).
                   |
               invoke()            value transfer, precompiles, revert of state, logs, refunds
                   |
-              execute()           picks a tier from the code's heat
+              execute()           selects a tier at each region entry
              /         \
        runT0()          runT1()
    decode bytecode      run the schedule: BEGIN items check stack and gas per block,
-   one opcode at a      static jumps hold their target item, fused items run
+   one opcode at a      static jumps carry byte offsets, fused items run
    time; prove jump     PUSH+OP, DUPn+OP, SWAPn+OP, compare+JUMPI ... as one step
    targets locally          ^
         |                   |
-        +--- hot: compile --+     analysis.compile(): one pass over the bytecode
+        +--- hot: compile --+     analysis.region() emits one region
                   |
               slowOp()            storage, memory ranges, logs, calls, creates
 ```
 
 - **Tier 0** runs cold code with no preparation. It checks the stack and charges static gas from a
-  per-fork table. It proves a jump target with a 32-byte backstep from the target, so it never
-  scans a contract from offset zero.
-- **Tier 1** runs code that earned a schedule: one heat unit per four code bytes, two units per
-  call and one per taken jump. A frame that turns hot at a jump continues in Tier 1 at the target.
-  `--tier 0` and `--tier 1` force one tier for every frame.
+  per-fork table. The jump validator searches back in 32-byte windows. After 64 overlapping
+  PUSH candidates it falls back to decoding from offset zero.
+- **Tier 1** compiles an entry or JUMPDEST on its third visit. A frame can move between tiers
+  without restarting. The top word lives in four local limbs across scheduled operations.
+  Forced Tier 1 and warm benchmark caches compile whole contracts. Code over 49,152 bytes
+  always uses Tier 0.
 - **Memory.** A world owns one bump arena whose chunks return to a process pool. Accounts sit in a
   fixed bucket table; each account has a flat, linearly probed slot table of stable slot
-  addresses. The undo journal stores the address and old value of each changed word. All nested
-  frames share one lazily mapped EVM stack region and one memory buffer per call depth. There is
-  no garbage collector and no reference counting.
+  addresses. A 64-entry memo caches recent slots across accounts. The undo journal stores the
+  address and old value of each changed word. All nested frames share one lazily mapped EVM stack
+  region and one memory buffer per call depth. There is no garbage collector or reference counting.
 - **Arithmetic.** `U256` is four 64-bit limbs. `MUL`, `DIV` and `MOD` take a one-limb path inline.
   Division is Knuth D with a reciprocal in place of hardware 128-by-64 division.
 
@@ -89,6 +97,7 @@ tight arithmetic loops (`factorial`, `fibonacci`, `loop_arithmetic`).
 | `src/tx.silk` | transaction validation, intrinsic gas, EIP-7702, fees |
 | `src/trie.silk` | RLP and the Merkle Patricia state root |
 | `src/eest.silk`, `src/bench.silk` | the state-test runner and the benchmark runner |
+| `src/observe.silk` | EIP-3155 step output and fleet profiles |
 | `src/tests.silk` | unit tests |
 | `native/precompiles.c` | cryptographic precompiles over `/opt/evm-deps`, GMP and OpenSSL |
 | `native/host.c` | arguments, files, JSON (yyjson), worker processes |
@@ -118,6 +127,23 @@ keeps the schedules of the reference run, as a node keeps analysed code between 
 `silk build --release` produces one executable, `guillotine-silk`; `scripts/build.sh` publishes it
 as `build/guillotine-silk-bench` and `build/guillotine-silk-eest`, and the arguments select the
 tool. `GUILLOTINE_SILK_TIER=0` or `1` forces a tier in the benchmark runner.
+
+### Tracing
+
+Append `--trace <path|->` for one Tier 0 execution with a pre-op NDJSON record per instruction
+and a final summary. Gas cost is the static charge, zero for fully dynamic fees. Use
+`--trace-profile <path|->` for one schema-v1 JSON object in the selected mode. A dash sends
+output to stdout. Both flags bypass sampling and are mutually exclusive.
+
+```sh
+NEED_BENCH=1 ./scripts/cf_run.sh './scripts/build.sh && build/guillotine-silk-bench --workload /tmp/workloads/counter.json --trace -'
+NEED_BENCH=1 ./scripts/cf_run.sh './scripts/build.sh && build/guillotine-silk-bench --workload /tmp/workloads/factorial.json --mode cold --trace-profile -'
+NEED_BENCH=1 ./scripts/cf_run.sh './scripts/build.sh && python3 scripts/check_trace.py'
+```
+
+The profile times the ordinary transaction call. Separate replays count dispatches and raw
+opcodes, and must match its outcome. [PERF_REVIEW.md](PERF_REVIEW.md) covers the timing
+boundaries, cache keys, stack guards and remaining costs.
 
 ## Limits
 

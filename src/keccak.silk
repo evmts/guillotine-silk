@@ -212,7 +212,25 @@ fn permute(st: &mut [u64; 25]) -> () {
 
 /// The Keccak-256 digest of `n` bytes at `p`, as a big-endian word.
 pub fn keccak(p: [*]const u8, n: usize) -> U256 {
+  if n == 0 { return emptyHash() }
   let mut st: [u64; 25] = [0; 25]
+  if n == 32 || n == 64 {
+    st[0] = loadLe(p, 0)
+    st[1] = loadLe(p, 8)
+    st[2] = loadLe(p, 16)
+    st[3] = loadLe(p, 24)
+    if n == 64 {
+      st[4] = loadLe(p, 32)
+      st[5] = loadLe(p, 40)
+      st[6] = loadLe(p, 48)
+      st[7] = loadLe(p, 56)
+      st[8] = 1
+    } else {
+      st[4] = 1
+    }
+    st[16] = 0x8000000000000000
+    return finish(&mut st)
+  }
   let mut at: usize = 0
   while n - at >= 136 {
     let mut i: usize = 0
@@ -239,6 +257,10 @@ pub fn keccak(p: [*]const u8, n: usize) -> U256 {
   v = v | u64.shiftLeft(1, usize.toU64(8 * (left - lane * 8)))
   st[lane] = st[lane] ^ v
   st[16] = st[16] ^ 0x8000000000000000
+  return finish(&mut st)
+}
+
+fn finish(st: &mut [u64; 25]) -> U256 {
   permute(&mut st)
   return U256 { a: u64.byteSwap(st[3]), b: u64.byteSwap(st[2]), c: u64.byteSwap(st[1]), d: u64.byteSwap(st[0]) }
 }

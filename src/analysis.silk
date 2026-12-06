@@ -1,10 +1,9 @@
 //! Per-fork opcode facts and the Tier 1 analyzer.
 //!
-//! The analyzer makes one pass over a contract and writes a compact dispatch schedule: 8-byte
+//! The analyzer makes one pass over a region and writes a compact dispatch schedule: 8-byte
 //! items grouped into basic blocks. Each block starts with a BEGIN item that checks the stack
 //! bounds of the whole block and charges all of its static gas at once. Common opcode sequences
-//! become one fused item, and a jump whose target is a PUSH constant is resolved to the item index
-//! of its destination block.
+//! become one fused item. Static targets retain their byte offset for lazy linking.
 
 import silk.core.ownership { Copy }
 import silk.mem.pointer { Pointer }
@@ -15,7 +14,7 @@ import silk.num.u8
 import silk.num.usize
 import silk.num.i64
 import silk.num.i16
-import base { mr, rb, rw, ww, r32, w32, manyOf, oneOf, sizeOf, loadBe, shl, shr }
+import base { mr, rb, ww, w32, manyOf, oneOf, sizeOf, loadBe, shl, shr }
 import base
 import state { Arena, Schedule, alloc, allocZero }
 import u256 { U256 }
@@ -28,7 +27,7 @@ import u256
 /// - 1..19 are the binary operations in `binIndex` order.
 /// - `H_IMM`, `H_DUP`, `H_SWAP` and `H_RIMM` plus a `binIndex` are their fused forms.
 /// - 96..114 are the other operations the loop runs inline.
-/// - 115..131 exist only in schedules.
+/// - 115..146 exist only in schedules.
 /// - `H_SLOW` runs any other opcode out of line, with the opcode in operand `a`.
 pub const H_BIN: u64 = 1
 /// `PUSH imm; OP` with the immediate as the top operand.
@@ -67,6 +66,17 @@ pub const H_DUP_ISZERO_JUMPI: u64 = 133
 pub const H_DUP_DUP: u64 = 134
 /// `SWAPn; SWAPm` with `n | m << 8` in operand `a`.
 pub const H_SWAP_SWAP: u64 = 135
+pub const H_LOAD_SAR: u64 = 136
+pub const H_DUP_ADD_LOAD: u64 = 137
+pub const H_DUP_SWAP_MUL: u64 = 138
+pub const H_DUP_SWAP_ADD: u64 = 139
+pub const H_DUP_DUP_LT: u64 = 140
+pub const H_DUP_DUP_GT: u64 = 141
+pub const H_DUP_DUP_EQ: u64 = 142
+pub const H_DIV_CONST: u64 = 143
+pub const H_FALL: u64 = 144
+pub const H_PAIR_ADD_ROTATE: u64 = 145
+pub const H_SLOT_SUB: u64 = 146
 
 /// Code longer than this stays in Tier 0.
 pub const MAX_SCHEDULED: usize = 49152
@@ -305,9 +315,12 @@ fn open(p: &mut Pass) -> () {
 
 fn close(p: &mut Pass) -> () {
   if p.block != 0 {
-    let need: u64 = if p.need > 1024 { 1025 } else { i64.toU64(p.need) }
-    let peak: u64 = if p.peak > 1024 { 1025 } else { i64.toU64(p.peak) }
-    ww(p.items, p.block, item(H_BEGIN, need, p.gas | shl(peak, 20)))
+    // Compute the legal interval before narrowing. A minimum of 1025
+    // makes every legal stack height fail the unsigned range check.
+    let impossible = p.need + p.peak > 1024
+    let need: u64 = if impossible { 1025 } else { i64.toU64(p.need) }
+    let span: u64 = if impossible { 0 } else { i64.toU64(1024 - p.need - p.peak) }
+    ww(p.items, p.block, item(H_BEGIN, need, p.gas | shl(span, 20)))
     p.block = 0
   }
 }
@@ -333,24 +346,57 @@ fn valid(p: &Pass, op: u64) -> bool {
   return u16.toU64(info(p.tab, u64.toUsize(op)).need) != INVALID
 }
 
-/// Compiles `code` for `fork`. The schedule lives in `arena`.
-pub fn compile(arena: &mut Arena, code: [*]const u8, n: usize, fork: u32) -> *mut Schedule {
-  let made = oneOf<Schedule>(alloc(&mut arena, sizeOf<Schedule>()))
+/// A cold schedule fits in a small arena record independent of code length.
+/// Map values 0, 1 and 2 are visit counts. Real item indices start at 3.
+pub fn reserve(arena: &mut Arena, fork: u32) -> *mut Schedule {
+  let made = oneOf<Schedule>(allocZero(&mut arena, sizeOf<Schedule>()))
   let mut sh = made
   let s = mr(&mut sh)
-  let cap = 3 * n + 16
-  s.items = manyOf<u64>(alloc(&mut arena, cap * 8))
-  // A zero map entry means "no block starts here": item 0 is never a block.
+  s.items = manyOf<u64>(base.emptyBytes())
+  s.map = manyOf<u32>(base.emptyBytes())
+  s.fork = fork
+  return made
+}
+
+/// Allocate once, preserving stable item addresses across recursive calls.
+pub fn materialize(arena: &mut Arena, s: &mut Schedule, n: usize) -> () {
+  if s.count != 0 { return () }
+  s.items = manyOf<u64>(alloc(&mut arena, (3 * n + 16) * 8))
   s.map = manyOf<u32>(allocZero(&mut arena, (n + 1) * 4))
-  let fix = manyOf<u32>(alloc(&mut arena, (n + 2) * 4))
-  let mut fixes: usize = 0
+  s.count = 3
   let mut i: usize = 0
-  let mut p = Pass { items: s.items, out: 1, block: 0, need: 0, peak: 0, delta: 0, gas: 0, tab: opTable(fork) }
-  // Item 0 is where every invalid static jump lands.
-  ww(s.items, 0, item(H_FAIL, 0, 0))
-  let mut pc: usize = 0
+  while i < 8 {
+    let tag = s.visits[i]
+    if tag == 0 { break }
+    w32(s.map, u32.toUsize(tag & 65535), tag / 65536)
+    i = i + 1
+  }
+}
+
+/// Warm caches and forced Tier 1 use the same emitter over the entire code.
+pub fn compile(arena: &mut Arena, code: [*]const u8, n: usize, fork: u32) -> *mut Schedule {
+  let made = reserve(&mut arena, fork)
+  let mut sh = made
+  let s = mr(&mut sh)
+  materialize(&mut arena, &mut s, n)
+  drop region(&mut s, code, n, 0, true)
+  return made
+}
+
+/// Lazy regions start only at zero or a proven JUMPDEST, and stop before
+/// the next JUMPDEST. Thus regions never overlap, regardless of visit order.
+pub fn region(s: &mut Schedule, code: [*]const u8, n: usize, start: usize, eager: bool) -> usize {
+  let first = s.count
+  if start == 0 { s.entry = first }
+  let mut p = Pass { items: s.items, out: first, block: 0, need: 0, peak: 0, delta: 0, gas: 0, tab: opTable(s.fork) }
+  let mut pc = start
   while pc < n {
     let op = u8.toU64(rb(code, pc))
+    if !eager && pc != start && op == 0x5b {
+      close(&mut p)
+      emit(&mut p, H_FALL, 0, usize.toU64(pc))
+      break
+    }
     if op == 0x5b {
       close(&mut p)
       open(&mut p)
@@ -364,6 +410,7 @@ pub fn compile(arena: &mut Arena, code: [*]const u8, n: usize, fork: u32) -> *mu
     open(&mut p)
     if !valid(&p, op) {
       emit(&mut p, H_FAIL, 0, 0)
+      if !eager { break }
       close(&mut p)
       pc = pc + 1
       continue
@@ -375,25 +422,32 @@ pub fn compile(arena: &mut Arena, code: [*]const u8, n: usize, fork: u32) -> *mu
       let imm = immediate(code, n, pc + 1, len)
       let after: u64 = if next < n { u8.toU64(rb(code, next)) } else { 0 }
       let small = u256.fits64(imm) && imm.a <= 0xffffffff
-      // A static target: a code offset now, patched to an item index after the pass.
+      // Offset n is the invalid target sentinel.
       let dest: u64 = if small && imm.a < usize.toU64(n) { imm.a } else { usize.toU64(n) }
       use(&mut p, op)
       pc = next + 1
       if after == 0x56 {
         use(&mut p, after)
-        w32(fix, fixes, usize.toU32(p.out))
-        fixes = fixes + 1
         emit(&mut p, H_JUMP_S, 0, dest)
+        if !eager { break }
         close(&mut p)
       } else if after == 0x57 {
         use(&mut p, after)
-        w32(fix, fixes, usize.toU32(p.out))
-        fixes = fixes + 1
         emit(&mut p, H_JUMPI_S, 0, dest)
         close(&mut p)
       } else if small && fusable(after) && valid(&p, after) {
         use(&mut p, after)
         emit(&mut p, H_IMM + binIndex(after), 0, imm.a)
+      } else if u256.fits64(imm) && imm.a != 0 && after == 0x90 && next + 1 < n && rb(code, next + 1) == 4 {
+        use(&mut p, after)
+        use(&mut p, 4)
+        let shift = u32.toU64(u64.leadingZeros(imm.a))
+        let divisor = shl(imm.a, shift)
+        emit(&mut p, H_DIV_CONST, shift, 0)
+        ww(p.items, p.out, divisor)
+        ww(p.items, p.out + 1, u256.reciprocal(divisor))
+        p.out = p.out + 2
+        pc = next + 2
       } else if small && after == 0x90 && next + 1 < n && fusable(u8.toU64(rb(code, next + 1))) && valid(&p, u8.toU64(rb(code, next + 1))) {
         let third = u8.toU64(rb(code, next + 1))
         use(&mut p, after)
@@ -433,12 +487,51 @@ pub fn compile(arena: &mut Arena, code: [*]const u8, n: usize, fork: u32) -> *mu
       use(&mut p, op)
       use(&mut p, nb)
       use(&mut p, 0x57)
-      w32(fix, fixes, usize.toU32(p.out))
-      fixes = fixes + 1
       let h: u64 = if op == 0x15 { H_ISZERO_JUMPI } else if op == 0x10 { H_LT_JUMPI } else if op == 0x11 { H_GT_JUMPI } else { H_EQ_JUMPI }
       emit(&mut p, h, 0, dest)
       pc = pc + len + 3
       close(&mut p)
+    } else if op == 0x81 && nb == 0x81 && pc + 5 < n && rb(code, pc + 2) == 1 && rb(code, pc + 3) == 0x91 && rb(code, pc + 4) == 0x50 && rb(code, pc + 5) == 0x90 {
+      // [x, y] -> [y, x + y]. The two temporary copies still count.
+      use(&mut p, op)
+      use(&mut p, nb)
+      use(&mut p, 1)
+      use(&mut p, 0x91)
+      use(&mut p, 0x50)
+      use(&mut p, 0x90)
+      emit(&mut p, H_PAIR_ADD_ROTATE, 0, 0)
+      pc = pc + 6
+    } else if op >= 0x90 && op <= 0x9f && nb == 0x60 && pc + 5 < n && rb(code, pc + 3) == 0x90 && rb(code, pc + 4) == 3 && u8.toU64(rb(code, pc + 5)) == op {
+      // SWAPn PUSH1 k SWAP1 SUB SWAPn updates a counter below the top.
+      use(&mut p, op)
+      use(&mut p, nb)
+      use(&mut p, 0x90)
+      use(&mut p, 3)
+      use(&mut p, op)
+      emit(&mut p, H_SLOT_SUB, op - 0x8e, u8.toU64(rb(code, pc + 2)))
+      pc = pc + 6
+    } else if op == 0x51 && nb >= 0x60 && nb <= 0x7f && pc + u64.toUsize(nb) - 0x5d < n && rb(code, pc + u64.toUsize(nb) - 0x5d) == 0x1d && valid(&p, 0x1d) {
+      let len = u64.toUsize(nb - 0x5f)
+      let k = immediate(code, n, pc + 2, len)
+      let shift: u64 = if u256.fits64(k) && k.a < 256 { k.a } else { 256 }
+      use(&mut p, op)
+      use(&mut p, nb)
+      use(&mut p, 0x1d)
+      emit(&mut p, H_LOAD_SAR, shift, 0)
+      pc = pc + len + 3
+    } else if op >= 0x80 && op <= 0x8f && nb == 1 && pc + 2 < n && rb(code, pc + 2) == 0x51 {
+      use(&mut p, op)
+      use(&mut p, nb)
+      use(&mut p, 0x51)
+      emit(&mut p, H_DUP_ADD_LOAD, op - 0x7f, 0)
+      pc = pc + 3
+    } else if op == 0x80 && nb == 0x91 && pc + 2 < n && (rb(code, pc + 2) == 1 || rb(code, pc + 2) == 2) {
+      let third = u8.toU64(rb(code, pc + 2))
+      use(&mut p, op)
+      use(&mut p, nb)
+      use(&mut p, third)
+      emit(&mut p, if third == 2 { H_DUP_SWAP_MUL } else { H_DUP_SWAP_ADD }, 0, 0)
+      pc = pc + 3
     } else if op >= 0x80 && op <= 0x9f && fusable(nb) && valid(&p, nb) {
       use(&mut p, op)
       use(&mut p, nb)
@@ -454,16 +547,34 @@ pub fn compile(arena: &mut Arena, code: [*]const u8, n: usize, fork: u32) -> *mu
       use(&mut p, nb)
       use(&mut p, pushOp)
       use(&mut p, 0x57)
-      w32(fix, fixes, usize.toU32(p.out))
-      fixes = fixes + 1
       emit(&mut p, H_DUP_ISZERO_JUMPI, op - 0x7f, dest)
       pc = pc + len + 4
       close(&mut p)
     } else if op >= 0x80 && op <= 0x8f && nb >= 0x80 && nb <= 0x8f {
       use(&mut p, op)
       use(&mut p, nb)
-      emit(&mut p, H_DUP_DUP, (op - 0x7f) | ((nb - 0x7f) * 256), 0)
+      let pair = (op - 0x7f) | ((nb - 0x7f) * 256)
       pc = pc + 2
+      if pc + 1 < n {
+        let cmp = u8.toU64(rb(code, pc))
+        let pushOp = u8.toU64(rb(code, pc + 1))
+        if (cmp == 0x10 || cmp == 0x11 || cmp == 0x14) && pushOp >= 0x60 && pushOp <= 0x7f {
+          let len = u64.toUsize(pushOp - 0x5f)
+          if pc + len + 2 < n && rb(code, pc + len + 2) == 0x57 {
+            let target = immediate(code, n, pc + 2, len)
+            let dest = if u256.fits64(target) && target.a < usize.toU64(n) { target.a } else { usize.toU64(n) }
+            use(&mut p, cmp)
+            use(&mut p, pushOp)
+            use(&mut p, 0x57)
+            let handler = if cmp == 0x10 { H_DUP_DUP_LT } else if cmp == 0x11 { H_DUP_DUP_GT } else { H_DUP_DUP_EQ }
+            emit(&mut p, handler, pair, dest)
+            pc = pc + len + 3
+            close(&mut p)
+            continue
+          }
+        }
+      }
+      emit(&mut p, H_DUP_DUP, pair, 0)
     } else if op >= 0x90 && op <= 0x9f && nb >= 0x90 && nb <= 0x9f {
       use(&mut p, op)
       use(&mut p, nb)
@@ -499,23 +610,13 @@ pub fn compile(arena: &mut Arena, code: [*]const u8, n: usize, fork: u32) -> *mu
         emit(&mut p, plainId(op), 0, usize.toU64(pc))
       }
       pc = pc + 1
-      if endsBlock(op) || op == 0xf3 || op == 0xfd || op == 0xff { close(&mut p) }
+      if endsBlock(op) { close(&mut p) }
+      if !eager && (op == 0 || op == 0x56 || op == 0xf3 || op == 0xfd || op == 0xff) { break }
     }
   }
-  // Running off the end of the code is STOP.
-  emit(&mut p, 0, 0, 0)
+  if pc >= n { emit(&mut p, 0, 0, 0) }
   close(&mut p)
-  if p.out > cap { base.fatal(b"schedule overflow") }
-  // Resolve static jump targets to item indexes. An invalid target lands on item 0.
-  i = 0
-  while i < fixes {
-    let at = u32.toUsize(r32(fix, i))
-    let it = rw(s.items, at)
-    let target = u64.toUsize(shr(it, 32))
-    let to = u32.toU64(r32(s.map, target))
-    ww(s.items, at, (it & 0xffffffff) | shl(to, 32))
-    i = i + 1
-  }
+  if p.out > 3 * n + 16 { base.fatal(b"schedule overflow") }
   s.count = p.out
-  return made
+  return first
 }

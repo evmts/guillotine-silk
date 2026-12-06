@@ -509,7 +509,11 @@ pub fn divide(x: U256, y: U256, rem: bool) -> U256 {
 fn divideByLimb(x: U256, d0: u64, rem: bool) -> U256 {
   let s = u32.toU64(u64.leadingZeros(d0))
   let d = shl(d0, s)
-  let v = reciprocal(d)
+  return dividePrepared(x, d, s, reciprocal(d), rem)
+}
+
+/// The schedule holds a normalized nonzero divisor, its shift and its reciprocal.
+pub fn dividePrepared(x: U256, d: u64, s: u64, v: u64, rem: bool) -> U256 {
   let mut u4: u64 = 0
   let mut u3 = x.d
   let mut u2 = x.c

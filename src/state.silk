@@ -178,6 +178,7 @@ pub fn clearArena(a: &mut Arena) -> () {
 
 /// One storage slot. Its address never changes, so the journal can point at its fields.
 pub struct Slot {
+  pub owner: U256,
   pub k: U256,
   pub v: U256,
   pub original: U256,
@@ -185,13 +186,17 @@ pub struct Slot {
   pub warm: u64,
 }
 
-/// A Tier 1 dispatch schedule for one piece of code. Immutable once built.
+/// Append-only Tier 1 regions. Published items never move, even during recursive calls.
 pub struct Schedule {
   /// 8-byte items: handler in bits 0..15, operand `a` in bits 16..31, operand `b` in bits 32..63.
   pub items: [*]mut u64,
   pub count: usize,
-  /// Per code offset: the item index of the block that starts at a JUMPDEST, or `UNSEEN`.
+  /// Per code offset: the item index of the block that starts at a JUMPDEST, or a visit count (0..2).
   pub map: [*]mut u32,
+  pub entry: usize,
+  /// Before materialization, eight pairs of byte offset and visit count.
+  pub visits: [u32; 8],
+  pub fork: u32,
 }
 
 pub struct Account {
@@ -204,7 +209,7 @@ pub struct Account {
   pub table: [*]mut ?*mut Slot,
   pub cap: usize,
   pub count: usize,
-  /// Calls and taken jumps so far; code earns a schedule once this passes its threshold.
+  /// Visits to the entry point before promotion.
   pub heat: u64,
   pub schedule: ?*mut Schedule,
   /// The address of the code the cached hash belongs to.
@@ -223,12 +228,14 @@ pub struct Undo {
   pub code: [*]const u8,
   pub codeLen: usize,
   pub sched: ?*mut Schedule,
+  pub heat: u64,
 }
 
 const CODE_UNDO: u64 = 99
 
 pub struct World {
   pub arena: Arena,
+  pub memo: [?*mut Slot; 64],
   pub accounts: [?*mut Account; 1024],
   pub journal: [*]mut Undo,
   pub undo: usize,
@@ -326,6 +333,21 @@ pub fn slotAt(a: &Account, i: usize) -> ?*mut Slot {
 /// Finds or creates slot `k` of account `a`. The table is flat and linearly probed; it holds
 /// pointers so a slot's address survives growth.
 pub fn slot(w: &mut World, a: &mut Account, k: U256) -> *mut Slot {
+  let mixed = a.addr.a ^ k.a ^ u64.rotateLeft(k.b, 17) ^ u64.rotateLeft(k.c, 31) ^ u64.rotateLeft(k.d, 47)
+  let line = u64.toUsize(shr(wmul(mixed, 0x9e3779b97f4a7c15), 58))
+  let hit = w.memo[line]
+  if !Pointer.isNull(hit) {
+    let mut sh = nn(hit)
+    let s = mr(&mut sh)
+    if u256.eq(s.k, k) && u256.eq(s.owner, a.addr) { return nn(hit) }
+  }
+  let found = findSlot(&mut w, &mut a, k)
+  w.memo[line] = found
+  return found
+}
+
+@inlineNever
+fn findSlot(w: &mut World, a: &mut Account, k: U256) -> *mut Slot {
   let h = u64.toUsize(hashKey(k))
   if a.cap != 0 {
     let mask = a.cap - 1
@@ -360,6 +382,7 @@ pub fn slot(w: &mut World, a: &mut Account, k: U256) -> *mut Slot {
   let fresh = oneOf<Slot>(allocZero(&mut w.arena, sizeOf<Slot>()))
   let mut fh = fresh
   let made = mr(&mut fh)
+  made.owner = a.addr
   made.k = k
   let mask = a.cap - 1
   let mut i = h & mask
@@ -421,6 +444,7 @@ pub fn saveCode(w: &mut World, ah0: *mut Account) -> () {
   u.code = a.code
   u.codeLen = a.codeLen
   u.sched = a.schedule
+  u.heat = a.heat
 }
 
 /// Undoes every journal entry above `mark`.
@@ -442,6 +466,7 @@ pub fn revert(w: &mut World, mark: usize) -> () {
       a.code = u.code
       a.codeLen = u.codeLen
       a.schedule = u.sched
+      a.heat = u.heat
     }
   }
 }

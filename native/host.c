@@ -2,6 +2,7 @@
 // (yyjson), fork-based worker pools and sorting. The EVM itself is Silk.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <ftw.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -50,8 +51,10 @@ void h_write(int fd, const uint8_t *p, size_t n) {
     if (k < 0) {
       if (errno == EINTR)
         continue;
-      return;
+      perror("write");
+      _exit(1);
     }
+    if (!k) _exit(1);
     p += k;
     n -= (size_t)k;
   }
@@ -260,3 +263,14 @@ int h_join_workers(void) {
     bad += !(WIFEXITED(status) && WEXITSTATUS(status) == 0);
   return bad;
 }
+
+// Output errors must fail the command, including delayed errors on close.
+int h_trace_open(const char *path) {
+  if (!strcmp(path, "-"))
+    return STDOUT_FILENO;
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+  if (fd < 0)
+    perror(path);
+  return fd;
+}
+int h_trace_close(int fd) { return close(fd); }

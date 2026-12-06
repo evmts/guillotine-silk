@@ -20,7 +20,7 @@ pub fn main() -> i32 {
     if cstrEq(arg, b"--dir") { return eestMain() }
     i = i + 1
   }
-  err(b"usage: guillotine-silk --workload <path.json> --engine guillotine-silk --mode <cold|warm> [--warmup N] [--min-samples N] [--max-samples N] [--target-ms N]\n")
+  err(b"usage: guillotine-silk --workload <path.json> --engine guillotine-silk --mode <cold|warm> [--warmup N] [--min-samples N] [--max-samples N] [--target-ms N] [--trace path|- | --trace-profile path|-]\n")
   err(b"       guillotine-silk --dir <state_tests> [--threads N] [--filter text] [--tier adaptive|0|1]\n")
   return 2
 }
