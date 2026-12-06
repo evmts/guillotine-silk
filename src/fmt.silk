@@ -1,0 +1,100 @@
+//! A growable output buffer with the few formatters the command-line tools need.
+
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+import base
+import base { Bytes, rb, wb, offm, ptrOf, h_alloc_raw, h_free, h_copy, h_write }
+
+pub struct Out {
+  pub p: [*]mut u8,
+  pub n: usize,
+  pub cap: usize,
+}
+
+pub fn newOut() -> Out {
+  return Out { p: unsafe h_alloc_raw(4096), n: 0, cap: 4096 }
+}
+
+fn reserve(o: &mut Out, more: usize) -> () {
+  if o.n + more <= o.cap { return () }
+  let cap = 2 * (o.n + more)
+  let p = unsafe h_alloc_raw(cap)
+  unsafe h_copy(p, o.p, o.n)
+  unsafe h_free(o.p)
+  o.p = p
+  o.cap = cap
+}
+
+/// Appends a byte range.
+pub fn putBytes(o: &mut Out, b: Bytes) -> () {
+  reserve(&mut o, b.n)
+  unsafe h_copy(offm(o.p, o.n), b.p, b.n)
+  o.n = o.n + b.n
+}
+
+/// Appends literal bytes.
+pub fn put(o: &mut Out, s: &[u8]) -> () {
+  putBytes(&mut o, Bytes { p: ptrOf(s), n: s.length })
+}
+
+/// Appends a NUL-terminated host string.
+pub fn putC(o: &mut Out, p: [*]const u8) -> () {
+  putBytes(&mut o, Bytes { p: p, n: unsafe base.strlen(p) })
+}
+
+/// Appends a decimal number.
+pub fn putU64(o: &mut Out, v0: u64) -> () {
+  reserve(&mut o, 20)
+  let mut digits: usize = 0
+  let mut v = v0
+  let mut probe = v0
+  while true {
+    digits = digits + 1
+    probe = probe / 10
+    if probe == 0 { break }
+  }
+  let mut i = digits
+  while i > 0 {
+    i = i - 1
+    wb(o.p, o.n + i, u64.toU8(48 + v % 10))
+    v = v / 10
+  }
+  o.n = o.n + digits
+}
+
+/// Appends bytes as lowercase hexadecimal.
+pub fn putHex(o: &mut Out, b: Bytes) -> () {
+  reserve(&mut o, 2 * b.n)
+  let mut i: usize = 0
+  while i < b.n {
+    let v = u8.toU64(rb(b.p, i))
+    let hi = v / 16
+    let lo = v % 16
+    wb(o.p, o.n + 2 * i, u64.toU8(if hi < 10 { 48 + hi } else { 87 + hi }))
+    wb(o.p, o.n + 2 * i + 1, u64.toU8(if lo < 10 { 48 + lo } else { 87 + lo }))
+    i = i + 1
+  }
+  o.n = o.n + 2 * b.n
+}
+
+/// Writes the buffer to a file descriptor and empties it.
+pub fn flush(o: &mut Out, fd: i32) -> () {
+  unsafe h_write(fd, o.p, o.n)
+  o.n = 0
+}
+
+/// Parses a NUL-terminated decimal string. Returns -1 when it is not a number in range.
+pub fn parseInt(p: [*]const u8) -> i64 {
+  let n = unsafe base.strlen(p)
+  if n == 0 || n > 9 { return -1 }
+  let mut v: i64 = 0
+  let mut i: usize = 0
+  while i < n {
+    let c = rb(p, i)
+    if c < 48 || c > 57 { return -1 }
+    v = v * 10 + u8.toI64(c) - 48
+    i = i + 1
+  }
+  return v
+}

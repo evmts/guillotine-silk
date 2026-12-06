@@ -1,0 +1,479 @@
+//! Transaction processing: validation in the order the execution specs report it, intrinsic gas,
+//! access-list warming, EIP-7702 authorizations, the top-level call or creation, refunds and fees.
+
+import silk.mem.pointer { Pointer }
+import silk.num.u64
+import silk.num.u32
+import silk.num.u8
+import silk.num.i64
+import silk.num.usize
+import base { J, mr, rb, wb, off, offm, Bytes, noBytes, emptyBytes, pad, h_copy, h_ecrecover, manyOf, ptrOf }
+import base
+import u256 { U256 }
+import u256
+import keccak { keccak }
+import state { World, Schedule, Arena, account, slot, alloc, isDelegated, delegate }
+import state
+import json
+import trie { rlp, rlpInt, concat }
+import vm { newFrame, invoke, preId, createAddress }
+
+/// Half the secp256k1 group order: the largest `s` of a canonical signature.
+fn halfOrder() -> U256 {
+  return U256 { a: 0xdfe92f46681b20a0, b: 0x5d576e7357a4501d, c: 0xffffffffffffffff, d: 0x7fffffffffffffff }
+}
+
+/// The address that signed `hash`, or zero when recovery fails.
+pub fn recover(hash: [*]const u8, parity: i32, r: U256, s: U256) -> U256 {
+  let buf = pad()
+  u256.store32(buf, r)
+  u256.store32(offm(buf, 32), s)
+  let ok = unsafe h_ecrecover(hash, parity, buf, off(buf, 32), offm(buf, 64))
+  if ok == 0 { return u256.zero() }
+  return u256.addr(keccak(off(buf, 64), 64))
+}
+
+/// Loads one pre-state or workload account.
+pub fn initAccount(w: &mut World, addr: U256, obj: ?*mut J) -> () {
+  let mut ah = account(&mut w, addr)
+  let a = mr(&mut ah)
+  a.flags = a.flags | state.EXISTS
+  a.nonce = json.num(json.get(obj, b"nonce")).a
+  a.balance = json.num(json.get(obj, b"balance"))
+  let code = json.hexBytes(&mut w.arena, json.get(obj, b"code"))
+  a.code = code.p
+  a.codeLen = code.n
+  let storage = json.get(obj, b"storage")
+  let asObject = json.kind(storage) == json.OBJECT
+  let it = json.iter(storage)
+  while true {
+    let mut key = Pointer.null<J>()
+    let v = json.next(it, &mut key)
+    if Pointer.isNull(v) { break }
+    let k = if asObject { json.num(key) } else { json.num(json.at(v, 0)) }
+    let value = if asObject { json.num(v) } else { json.num(json.at(v, 1)) }
+    let mut sh = slot(&mut w, &mut a, k)
+    let s = mr(&mut sh)
+    s.original = value
+    s.v = value
+  }
+}
+
+fn setWarm(w: &mut World, addr: U256) -> () {
+  let mut ah = account(&mut w, addr)
+  let a = mr(&mut ah)
+  a.flags = a.flags | state.WARM
+}
+
+/// Warms the transaction's fixed address set and access list, and returns the intrinsic gas.
+pub fn prepare(w: &mut World, to: U256, data: Bytes, list: ?*mut J, create: bool) -> i64 {
+  let h = w.fork
+  let mut cost: i64 = 21000
+  if create && h >= state.HOMESTEAD { cost = cost + 32000 }
+  if h >= state.BERLIN {
+    let origin = w.origin
+    let coinbase = w.coinbase
+    setWarm(&mut w, origin)
+    setWarm(&mut w, to)
+    let mut i: u64 = 1
+    while i <= 17 {
+      if preId(h, u256.from64(i)) != 0 { setWarm(&mut w, u256.from64(i)) }
+      i = i + 1
+    }
+    if h >= state.OSAKA { setWarm(&mut w, u256.from64(256)) }
+    if h >= state.SHANGHAI { setWarm(&mut w, coinbase) }
+  }
+  let nonZero: i64 = if h >= state.ISTANBUL { 16 } else { 68 }
+  let mut i: usize = 0
+  while i < data.n {
+    let perByte: i64 = if rb(data.p, i) != 0 { nonZero } else { 4 }
+    cost = cost + perByte
+    i = i + 1
+  }
+  if create && h >= state.SHANGHAI { cost = cost + 2 * usize.toI64((data.n + 31) / 32) }
+  let it = json.iter(list)
+  while true {
+    let mut unused = Pointer.null<J>()
+    let v = json.next(it, &mut unused)
+    if Pointer.isNull(v) { break }
+    let who = json.num(json.get(v, b"address"))
+    setWarm(&mut w, who)
+    cost = cost + 2400
+    let mut keys = json.get(v, b"storageKeys")
+    if Pointer.isNull(keys) { keys = json.get(v, b"storage_keys") }
+    let kit = json.iter(keys)
+    while true {
+      let mut unusedKey = Pointer.null<J>()
+      let k = json.next(kit, &mut unusedKey)
+      if Pointer.isNull(k) { break }
+      let mut ah = account(&mut w, who)
+      let mut sh = slot(&mut w, mr(&mut ah), json.num(k))
+      let s = mr(&mut sh)
+      s.warm = 1
+      cost = cost + 1900
+    }
+  }
+  return cost
+}
+
+/// The EIP-4844 blob base fee for an excess blob gas value.
+pub fn blobFee(h: u32, excess: U256) -> U256 {
+  let d = u256.from64(if h >= state.PRAGUE { 5007716 } else { 3338477 })
+  let all = u256.not(u256.zero())
+  let mut total = u256.zero()
+  let mut term = d
+  let mut i: u64 = 1
+  while !u256.isZero(term) {
+    if !u256.isZero(excess) && u256.gt(term, u256.divide(all, excess, false)) { return all }
+    total = u256.add(total, term)
+    term = u256.divide(u256.mul(term, excess), u256.mul(d, u256.from64(i)), false)
+    i = i + 1
+  }
+  return u256.divide(total, d, false)
+}
+
+fn addrBytes(a: &mut Arena, addr: U256) -> Bytes {
+  let buf = alloc(&mut a, 32)
+  u256.store32(buf, addr)
+  return Bytes { p: off(buf, 12), n: 20 }
+}
+
+/// Applies the EIP-7702 authorization list.
+fn authorize(w: &mut World, auth: ?*mut J) -> () {
+  let it = json.iter(auth)
+  while true {
+    let mut unused = Pointer.null<J>()
+    let v = json.next(it, &mut unused)
+    if Pointer.isNull(v) { break }
+    let chain = json.num(json.get(v, b"chainId"))
+    let nonce = json.num(json.get(v, b"nonce"))
+    let addr = json.num(json.get(v, b"address"))
+    let s = json.num(json.get(v, b"s"))
+    let y = json.num(json.get(v, b"v"))
+    let badChain = !u256.isZero(chain) && !u256.eq(chain, w.chain)
+    let badNonce = !u256.fits64(nonce) || nonce.a == 0xffffffffffffffff
+    if badChain || badNonce || !u256.fits64(y) || y.a > 1 || u256.gt(s, halfOrder()) { continue }
+    let mut fields: [Bytes; 3] = [noBytes(); 3]
+    fields[0] = rlpInt(&mut w.arena, chain)
+    let target = addrBytes(&mut w.arena, addr)
+    fields[1] = rlp(&mut w.arena, target, false)
+    fields[2] = rlpInt(&mut w.arena, nonce)
+    let body = concat(&mut w.arena, &fields, 3)
+    let mut parts: [Bytes; 2] = [noBytes(); 2]
+    let magic = alloc(&mut w.arena, 1)
+    wb(magic, 0, 5)
+    parts[0] = Bytes { p: magic, n: 1 }
+    parts[1] = rlp(&mut w.arena, body, true)
+    let message = concat(&mut w.arena, &parts, 2)
+    let hash = alloc(&mut w.arena, 32)
+    u256.store32(hash, keccak(message.p, message.n))
+    let signer = recover(hash, u64.toI32(y.a), json.num(json.get(v, b"r")), s)
+    if u256.isZero(signer) { continue }
+    let mut th = account(&mut w, signer)
+    let t = mr(&mut th)
+    t.flags = t.flags | state.WARM
+    let hasOtherCode = t.codeLen != 0 && !(t.codeLen == 23 && rb(t.code, 0) == 0xef && rb(t.code, 1) == 0x01 && rb(t.code, 2) == 0)
+    if t.nonce != nonce.a || hasOtherCode { continue }
+    if (t.flags & state.EXISTS) != 0 { w.refund = w.refund + 12500 }
+    t.flags = t.flags | state.EXISTS
+    t.nonce = t.nonce + 1
+    if u256.isZero(addr) {
+      t.code = emptyBytes()
+      t.codeLen = 0
+    } else {
+      let code = alloc(&mut w.arena, 23)
+      wb(code, 0, 0xef)
+      wb(code, 1, 0x01)
+      wb(code, 2, 0)
+      unsafe h_copy(offm(code, 3), target.p, 20)
+      t.code = code
+      t.codeLen = 23
+    }
+    t.schedule = Pointer.null<Schedule>()
+    t.heat = 0
+  }
+}
+
+/// A cursor over RLP input.
+struct Cursor {
+  p: [*]const u8,
+  n: usize,
+}
+
+/// Decodes one canonical RLP item and advances the cursor. `out` receives the payload.
+fn item(src: &mut Cursor, out: &mut Bytes, list: bool) -> bool {
+  if src.n == 0 { return false }
+  let tag = u8.toUsize(rb(src.p, 0))
+  if (tag >= 192) != list { return false }
+  let mut skip: usize = if tag < 128 { 0 } else { 1 }
+  let lead: usize = if list { 192 } else { 128 }
+  let mut n: usize = if tag < 128 { 1 } else { tag - lead }
+  if n >= 56 {
+    let k = n - 55
+    if k > 8 || src.n <= k || rb(src.p, 1) == 0 { return false }
+    n = u64.toUsize(u256.loadN(off(src.p, 1), k).a)
+    if n < 56 { return false }
+    skip = skip + k
+  }
+  if skip > src.n || n > src.n - skip { return false }
+  out.p = off(src.p, skip)
+  out.n = n
+  src.p = off(src.p, skip + n)
+  src.n = src.n - skip - n
+  return true
+}
+
+/// Checks that the fixture's raw transaction bytes carry a signature by `sender`.
+fn signedBy(w: &mut World, post: ?*mut J, kind: u64, sender: U256) -> bool {
+  let raw = json.hexBytes(&mut w.arena, json.get(post, b"txbytes"))
+  let mut src = Cursor { p: raw.p, n: raw.n }
+  if kind != 0 {
+    if src.n == 0 || u8.toU64(rb(src.p, 0)) != kind { return false }
+    src.p = off(src.p, 1)
+    src.n = src.n - 1
+  }
+  let mut body = noBytes()
+  if !item(&mut src, &mut body, true) || src.n != 0 { return false }
+  let mut fields = Cursor { p: body.p, n: body.n }
+  let count: usize = if kind == 0 { 6 } else if kind == 1 { 8 } else if kind == 2 { 9 } else if kind == 3 { 11 } else { 10 }
+  let mut i: usize = 0
+  while i < count {
+    let mut skipped = noBytes()
+    if fields.n == 0 { return false }
+    let isList = rb(fields.p, 0) >= 192
+    if !item(&mut fields, &mut skipped, isList) { return false }
+    i = i + 1
+  }
+  let mut signing = Bytes { p: body.p, n: body.n - fields.n }
+  let mut vrs: [U256; 3] = [u256.zero(); 3]
+  i = 0
+  while i < 3 {
+    let mut x = noBytes()
+    if !item(&mut fields, &mut x, false) || x.n > 32 || (x.n != 0 && rb(x.p, 0) == 0) { return false }
+    vrs[i] = u256.loadN(x.p, x.n)
+    i = i + 1
+  }
+  if fields.n != 0 { return false }
+  let mut v = vrs[0]
+  if kind == 0 {
+    if u256.fits64(v) && (v.a == 27 || v.a == 28) {
+      v = u256.from64(v.a - 27)
+    } else if w.fork >= state.SPURIOUS && !u256.lt(v, u256.from64(35)) {
+      v = u256.sub(v, u256.from64(35))
+      if !u256.eq(u256.shrFill(v, 1, 0), w.chain) { return false }
+      v = u256.from64(v.a & 1)
+      let mut parts: [Bytes; 4] = [noBytes(); 4]
+      parts[0] = signing
+      parts[1] = rlpInt(&mut w.arena, w.chain)
+      parts[2] = rlpInt(&mut w.arena, u256.zero())
+      parts[3] = rlpInt(&mut w.arena, u256.zero())
+      signing = concat(&mut w.arena, &parts, 4)
+    } else {
+      return false
+    }
+  }
+  if !u256.fits64(v) || v.a > 1 { return false }
+  if w.fork >= state.HOMESTEAD && u256.gt(vrs[2], halfOrder()) { return false }
+  signing = rlp(&mut w.arena, signing, true)
+  if kind != 0 {
+    let tag = alloc(&mut w.arena, 1)
+    wb(tag, 0, u64.toU8(kind))
+    let mut parts: [Bytes; 2] = [noBytes(); 2]
+    parts[0] = Bytes { p: tag, n: 1 }
+    parts[1] = signing
+    signing = concat(&mut w.arena, &parts, 2)
+  }
+  let hash = alloc(&mut w.arena, 32)
+  u256.store32(hash, keccak(signing.p, signing.n))
+  if u256.isZero(sender) { return false }
+  return u256.eq(sender, recover(hash, u64.toI32(v.a), vrs[1], vrs[2]))
+}
+
+pub const TYPE_4_TX_PRE_FORK: u32 = 1
+pub const TYPE_3_TX_PRE_FORK: u32 = 2
+pub const TYPE_2_TX_PRE_FORK: u32 = 3
+pub const TYPE_1_TX_PRE_FORK: u32 = 4
+pub const INVALID_CHAINID: u32 = 5
+pub const INVALID_SIGNATURE_VRS: u32 = 6
+pub const TYPE_4_TX_CONTRACT_CREATION: u32 = 7
+pub const TYPE_4_EMPTY_AUTHORIZATION_LIST: u32 = 8
+pub const TYPE_3_TX_CONTRACT_CREATION: u32 = 9
+pub const GAS_LIMIT_EXCEEDS_MAXIMUM: u32 = 10
+pub const GAS_ALLOWANCE_EXCEEDED: u32 = 11
+pub const SENDER_NOT_EOA: u32 = 12
+pub const NONCE_MISMATCH_TOO_HIGH: u32 = 13
+pub const NONCE_MISMATCH_TOO_LOW: u32 = 14
+pub const NONCE_IS_MAX: u32 = 15
+pub const INITCODE_SIZE_EXCEEDED: u32 = 16
+pub const PRIORITY_GREATER_THAN_MAX_FEE_PER_GAS: u32 = 17
+pub const INSUFFICIENT_MAX_FEE_PER_GAS: u32 = 18
+pub const TYPE_3_TX_ZERO_BLOBS: u32 = 19
+pub const TYPE_3_TX_BLOB_COUNT_EXCEEDED: u32 = 20
+pub const INSUFFICIENT_MAX_FEE_PER_BLOB_GAS: u32 = 21
+pub const TYPE_3_TX_INVALID_BLOB_VERSIONED_HASH: u32 = 22
+pub const INTRINSIC_GAS_TOO_LOW: u32 = 23
+pub const INTRINSIC_GAS_BELOW_FLOOR_GAS_COST: u32 = 24
+pub const INSUFFICIENT_ACCOUNT_FUNDS: u32 = 25
+
+fn lit(s: &[u8]) -> Bytes { return Bytes { p: ptrOf(s), n: s.length } }
+
+/// The execution-spec name of a rejection code. Code 0 is a valid transaction.
+pub fn exceptionName(code: u32) -> Bytes {
+  return match code {
+    1 => lit(b"TransactionException.TYPE_4_TX_PRE_FORK")
+    2 => lit(b"TransactionException.TYPE_3_TX_PRE_FORK")
+    3 => lit(b"TransactionException.TYPE_2_TX_PRE_FORK")
+    4 => lit(b"TransactionException.TYPE_1_TX_PRE_FORK")
+    5 => lit(b"TransactionException.INVALID_CHAINID")
+    6 => lit(b"TransactionException.INVALID_SIGNATURE_VRS")
+    7 => lit(b"TransactionException.TYPE_4_TX_CONTRACT_CREATION")
+    8 => lit(b"TransactionException.TYPE_4_EMPTY_AUTHORIZATION_LIST")
+    9 => lit(b"TransactionException.TYPE_3_TX_CONTRACT_CREATION")
+    10 => lit(b"TransactionException.GAS_LIMIT_EXCEEDS_MAXIMUM")
+    11 => lit(b"TransactionException.GAS_ALLOWANCE_EXCEEDED")
+    12 => lit(b"TransactionException.SENDER_NOT_EOA")
+    13 => lit(b"TransactionException.NONCE_MISMATCH_TOO_HIGH")
+    14 => lit(b"TransactionException.NONCE_MISMATCH_TOO_LOW")
+    15 => lit(b"TransactionException.NONCE_IS_MAX")
+    16 => lit(b"TransactionException.INITCODE_SIZE_EXCEEDED")
+    17 => lit(b"TransactionException.PRIORITY_GREATER_THAN_MAX_FEE_PER_GAS")
+    18 => lit(b"TransactionException.INSUFFICIENT_MAX_FEE_PER_GAS")
+    19 => lit(b"TransactionException.TYPE_3_TX_ZERO_BLOBS")
+    20 => lit(b"TransactionException.TYPE_3_TX_BLOB_COUNT_EXCEEDED")
+    21 => lit(b"TransactionException.INSUFFICIENT_MAX_FEE_PER_BLOB_GAS")
+    22 => lit(b"TransactionException.TYPE_3_TX_INVALID_BLOB_VERSIONED_HASH")
+    23 => lit(b"TransactionException.INTRINSIC_GAS_TOO_LOW")
+    24 => lit(b"TransactionException.INTRINSIC_GAS_BELOW_FLOOR_GAS_COST")
+    25 => lit(b"TransactionException.INSUFFICIENT_ACCOUNT_FUNDS")
+    _ => lit(b"valid")
+  }
+}
+
+/// The floor data cost of EIP-7623.
+pub fn floorGas(data: Bytes) -> i64 {
+  let mut floor: i64 = 21000
+  let mut i: usize = 0
+  while i < data.n {
+    let perByte: i64 = if rb(data.p, i) != 0 { 40 } else { 10 }
+    floor = floor + perByte
+    i = i + 1
+  }
+  return floor
+}
+
+/// Validates and executes one state-test transaction. Returns 0, or the rejection code.
+pub fn transaction(w: &mut World, tx: ?*mut J, post: ?*mut J) -> u32 {
+  let h = w.fork
+  let idx = json.get(post, b"indexes")
+  let di = u64.toUsize(json.num(json.get(idx, b"data")).a)
+  let data = json.hexBytes(&mut w.arena, json.at(json.get(tx, b"data"), di))
+  let value = json.num(json.at(json.get(tx, b"value"), u64.toUsize(json.num(json.get(idx, b"value")).a)))
+  let limit = json.num(json.at(json.get(tx, b"gasLimit"), u64.toUsize(json.num(json.get(idx, b"gas")).a)))
+  let list = json.at(json.get(tx, b"accessLists"), di)
+  let auth = json.get(tx, b"authorizationList")
+  let blobs = json.get(tx, b"blobVersionedHashes")
+  let hasAuth = !Pointer.isNull(auth)
+  let hasBlobs = !Pointer.isNull(blobs)
+  let kind: u64 = if hasAuth { 4 } else if hasBlobs { 3 } else if !Pointer.isNull(json.get(tx, b"maxFeePerGas")) { 2 } else if json.kind(list) == json.ARRAY { 1 } else { 0 }
+  if kind == 4 && h < state.PRAGUE { return TYPE_4_TX_PRE_FORK }
+  if kind == 3 && h < state.CANCUN { return TYPE_3_TX_PRE_FORK }
+  if kind == 2 && h < state.LONDON { return TYPE_2_TX_PRE_FORK }
+  if kind == 1 && h < state.BERLIN { return TYPE_1_TX_PRE_FORK }
+  let chainId = json.get(tx, b"chainId")
+  if !Pointer.isNull(chainId) && !u256.eq(json.num(chainId), w.chain) { return INVALID_CHAINID }
+  let origin = json.num(json.get(tx, b"sender"))
+  w.origin = origin
+  if !signedBy(&mut w, post, kind, origin) { return INVALID_SIGNATURE_VRS }
+  let mut sh = account(&mut w, origin)
+  let sender = mr(&mut sh)
+  let toText = json.str(json.get(tx, b"to"))
+  let create = toText.n < 3
+  let mut to = json.num(json.get(tx, b"to"))
+  if create { to = createAddress(origin, sender.nonce) }
+  if hasAuth && create { return TYPE_4_TX_CONTRACT_CREATION }
+  if hasAuth && json.count(auth) == 0 { return TYPE_4_EMPTY_AUTHORIZATION_LIST }
+  if hasBlobs && create { return TYPE_3_TX_CONTRACT_CREATION }
+  if h >= state.OSAKA && u256.gt(limit, u256.from64(16777216)) { return GAS_LIMIT_EXCEEDS_MAXIMUM }
+  if u256.gt(limit, w.limit) { return GAS_ALLOWANCE_EXCEEDED }
+  if h >= state.LONDON && sender.codeLen != 0 && !isDelegated(&w, &sender) { return SENDER_NOT_EOA }
+  let txNonce = json.num(json.get(tx, b"nonce"))
+  let have = u256.from64(sender.nonce)
+  if u256.lt(have, txNonce) { return NONCE_MISMATCH_TOO_HIGH }
+  if u256.gt(have, txNonce) { return NONCE_MISMATCH_TOO_LOW }
+  if sender.nonce == 0xffffffffffffffff { return NONCE_IS_MAX }
+  if create && h >= state.SHANGHAI && data.n > 49152 { return INITCODE_SIZE_EXCEEDED }
+  let max = if kind >= 2 { json.num(json.get(tx, b"maxFeePerGas")) } else { json.num(json.get(tx, b"gasPrice")) }
+  let tip = if kind >= 2 { json.num(json.get(tx, b"maxPriorityFeePerGas")) } else { max }
+  if u256.gt(tip, max) { return PRIORITY_GREATER_THAN_MAX_FEE_PER_GAS }
+  if u256.lt(max, w.base) { return INSUFFICIENT_MAX_FEE_PER_GAS }
+  let room = u256.sub(max, w.base)
+  w.price = u256.add(w.base, if u256.lt(tip, room) { tip } else { room })
+  let blobMax = json.num(json.get(tx, b"maxFeePerBlobGas"))
+  w.nhashes = json.count(blobs)
+  let blobGas = u256.from64(usize.toU64(w.nhashes) * 131072)
+  if hasBlobs {
+    if w.nhashes == 0 { return TYPE_3_TX_ZERO_BLOBS }
+    let most: usize = if h >= state.OSAKA { 6 } else if h >= state.PRAGUE { 9 } else { 6 }
+    if w.nhashes > most { return TYPE_3_TX_BLOB_COUNT_EXCEEDED }
+    if u256.lt(blobMax, w.blobbase) { return INSUFFICIENT_MAX_FEE_PER_BLOB_GAS }
+    w.hashes = manyOf<U256>(alloc(&mut w.arena, w.nhashes * 32))
+    let mut j: usize = 0
+    while j < w.nhashes {
+      let hash = json.num(json.at(blobs, j))
+      unsafe { Pointer.write(Pointer.atMut(w.hashes, j), hash) }
+      if base.shr(hash.d, 56) != 1 { return TYPE_3_TX_INVALID_BLOB_VERSIONED_HASH }
+      j = j + 1
+    }
+  }
+  let intrinsic = prepare(&mut w, to, data, list, create) + 25000 * usize.toI64(json.count(auth))
+  let mut floor: i64 = 0
+  if u256.lt(limit, u256.from64(i64.toU64(intrinsic))) { return INTRINSIC_GAS_TOO_LOW }
+  if h >= state.PRAGUE {
+    floor = floorGas(data)
+    if u256.lt(limit, u256.from64(i64.toU64(floor))) { return INTRINSIC_GAS_BELOW_FLOOR_GAS_COST }
+  }
+  if u256.lt(sender.balance, value) { return INSUFFICIENT_ACCOUNT_FUNDS }
+  let spare = u256.sub(sender.balance, value)
+  if u256.gt(max, u256.divide(spare, limit, false)) { return INSUFFICIENT_ACCOUNT_FUNDS }
+  if !u256.isZero(blobGas) && u256.gt(blobMax, u256.divide(u256.sub(spare, u256.mul(max, limit)), blobGas, false)) {
+    return INSUFFICIENT_ACCOUNT_FUNDS
+  }
+  let upfront = u256.add(u256.mul(w.price, limit), u256.mul(blobGas, w.blobbase))
+  sender.balance = u256.sub(sender.balance, upfront)
+  sender.nonce = sender.nonce + 1
+  sender.flags = sender.flags | state.EXISTS
+  if hasAuth { authorize(&mut w, auth) }
+  let mut th = account(&mut w, to)
+  let t = mr(&mut th)
+  if !create && isDelegated(&w, &t) { setWarm(&mut w, delegate(&t)) }
+  let gasLimit = u64.toI64(limit.a)
+  let mut f = newFrame(account(&mut w, to))
+  f.caller = w.origin
+  f.value = value
+  f.gas = gasLimit - intrinsic
+  if create {
+    f.code = data.p
+    f.codeLen = data.n
+  } else {
+    f.input = data.p
+    f.inputLen = data.n
+  }
+  let op: u64 = if create { 0xf0 } else { 0xf1 }
+  let r = invoke(&mut w, &mut f, to, op)
+  let mut used = gasLimit - r.gas
+  let quotient: i64 = if h >= state.LONDON { 5 } else { 2 }
+  let cap = used / quotient
+  let refunded: i64 = if w.refund < cap { w.refund } else { cap }
+  used = used - refunded
+  if used < floor { used = floor }
+  let back = u256.mul(u256.from64(i64.toU64(gasLimit - used)), w.price)
+  let mut sh2 = account(&mut w, origin)
+  let payer = mr(&mut sh2)
+  payer.balance = u256.add(payer.balance, back)
+  let coinbase = w.coinbase
+  let mut mh = account(&mut w, coinbase)
+  let miner = mr(&mut mh)
+  miner.balance = u256.add(miner.balance, u256.mul(u256.sub(w.price, w.base), u256.from64(i64.toU64(used))))
+  miner.flags = miner.flags | state.EXISTS | state.TOUCHED
+  return 0
+}

@@ -1,0 +1,8 @@
+[package]
+name = "guillotine-silk"
+version = "0.1.0"
+silk-version = "0.1.0-dev.119"
+
+[native.archive.evm_deps]
+url = "file:///opt/evm-deps.tar"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"

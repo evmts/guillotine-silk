@@ -1,0 +1,26 @@
+//! `guillotine-silk`: one executable with two front ends, selected by its arguments.
+//!
+//! - `--workload <path.json> ...` runs the benchmark runner (`guillotine-silk-bench`).
+//! - `--dir <fixtures> ...` runs the EEST state-test runner (`guillotine-silk-eest`).
+
+import base { h_argc, h_argv, cstrEq, err }
+import analysis { initTables }
+import vm { initScratch }
+import bench { benchMain }
+import eest { eestMain }
+
+pub fn main() -> i32 {
+  initTables()
+  initScratch()
+  let argc = unsafe h_argc()
+  let mut i: i32 = 1
+  while i < argc {
+    let arg = unsafe h_argv(i)
+    if cstrEq(arg, b"--workload") { return benchMain() }
+    if cstrEq(arg, b"--dir") { return eestMain() }
+    i = i + 1
+  }
+  err(b"usage: guillotine-silk --workload <path.json> --engine guillotine-silk --mode <cold|warm> [--warmup N] [--min-samples N] [--max-samples N] [--target-ms N]\n")
+  err(b"       guillotine-silk --dir <state_tests> [--threads N] [--filter text] [--tier adaptive|0|1]\n")
+  return 2
+}

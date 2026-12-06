@@ -1,0 +1,233 @@
+//! Unit tests. Run with `silk test --root src/tests.silk` inside the container.
+
+import silk.num.u64
+import base { mr, ptrOf, emptyBytes }
+import base
+import u256 { U256 }
+import u256
+import keccak { keccak, emptyHash }
+import state { newWorld, freeWorld, account, slot }
+import state
+import analysis { initTables }
+import trie { stateRoot }
+import vm { initScratch, newFrame, invoke, createAddress, Result }
+
+fn word(d: u64, c: u64, b: u64, a: u64) -> U256 { return U256 { a: a, b: b, c: c, d: d } }
+
+fn max() -> U256 { return u256.not(u256.zero()) }
+
+fn setup() -> () {
+  initTables()
+  initScratch()
+}
+
+/// Deploys `code` at 0x1000 in a fresh Osaka world, calls it with 1,000,000 gas and returns the
+/// result. The output is copied out before the world is released.
+fn exec(code: &[u8], tier: u32, out: &mut U256) -> Result {
+  setup()
+  let world = newWorld(state.OSAKA, tier)
+  let mut wh = world
+  let w = mr(&mut wh)
+  let mut th = account(&mut w, u256.from64(0x1000))
+  let t = mr(&mut th)
+  t.flags = state.EXISTS
+  t.code = ptrOf(code)
+  t.codeLen = code.length
+  let mut f = newFrame(account(&mut w, u256.from64(0x1000)))
+  f.caller = u256.from64(0x2000)
+  f.gas = 1000000
+  let mut r = invoke(&mut w, &mut f, u256.from64(0x1000), 0xf1)
+  if r.out.n == 32 { out.* = u256.load32(r.out.p) }
+  r.out = base.noBytes()
+  freeWorld(world)
+  return r
+}
+
+/// Runs `code` in all three tier modes and requires identical status, gas and output word.
+fn runAll(code: &[u8], out: &mut U256) -> Result {
+  let mut o0 = u256.zero()
+  let mut o1 = u256.zero()
+  let mut o2 = u256.zero()
+  let r0 = exec(code, state.TIER_FORCE0, &mut o0)
+  let r1 = exec(code, state.TIER_FORCE1, &mut o1)
+  let r2 = exec(code, state.TIER_ADAPTIVE, &mut o2)
+  if r0.status != r1.status || r0.status != r2.status { Intrinsic.trap("tiers disagree on status") }
+  if r0.gas != r1.gas || r0.gas != r2.gas { Intrinsic.trap("tiers disagree on gas") }
+  if !u256.eq(o0, o1) || !u256.eq(o0, o2) { Intrinsic.trap("tiers disagree on output") }
+  out.* = o0
+  return r0
+}
+
+test fn addCarriesAcrossLimbs() {
+  let x = word(0, 0, 0xffffffffffffffff, 0xffffffffffffffff)
+  let s = u256.add(x, u256.from64(1))
+  if !u256.eq(s, word(0, 1, 0, 0)) { Intrinsic.trap("carry") }
+  if !u256.isZero(u256.add(max(), u256.from64(1))) { Intrinsic.trap("wrap") }
+  if !u256.eq(u256.sub(u256.zero(), u256.from64(1)), max()) { Intrinsic.trap("borrow") }
+}
+
+test fn mulTruncatesTo256Bits() {
+  // (2^128 - 1)^2 = 2^256 - 2^129 + 1
+  let x = word(0, 0, 0xffffffffffffffff, 0xffffffffffffffff)
+  let p = u256.mul(x, x)
+  if !u256.eq(p, word(0xffffffffffffffff, 0xfffffffffffffffe, 0, 1)) { Intrinsic.trap("square") }
+  if !u256.eq(u256.mul(max(), max()), u256.from64(1)) { Intrinsic.trap("wrapping square") }
+}
+
+test fn divisionIdentityHolds() {
+  let x = word(0x123456789abcdef0, 0x0fedcba987654321, 0xdeadbeefcafebabe, 0x0123456789abcdef)
+  let ys: [U256; 5] = [
+    u256.from64(7),
+    word(0, 0, 3, 0xffffffffffffffff),
+    word(0, 0x8000000000000000, 0, 1),
+    word(0x1234, 0, 0, 0xffffffffffffffff),
+    word(0, 0, 0xffffffffffffffff, 0xffffffffffffffff),
+  ]
+  let mut i: usize = 0
+  while i < 5 {
+    let y = ys[i]
+    let q = u256.divide(x, y, false)
+    let r = u256.divide(x, y, true)
+    if !u256.eq(u256.add(u256.mul(q, y), r), x) { Intrinsic.trap("q*y+r != x") }
+    if !u256.lt(r, y) { Intrinsic.trap("remainder not below divisor") }
+    i = i + 1
+  }
+  if !u256.isZero(u256.divide(x, u256.zero(), false)) { Intrinsic.trap("x/0") }
+  if !u256.isZero(u256.divide(x, u256.zero(), true)) { Intrinsic.trap("x%0") }
+}
+
+test fn signedDivisionRoundsTowardZero() {
+  let minusSeven = u256.neg(u256.from64(7))
+  if !u256.eq(u256.sdivide(minusSeven, u256.from64(2), false), u256.neg(u256.from64(3))) { Intrinsic.trap("-7/2") }
+  if !u256.eq(u256.sdivide(minusSeven, u256.from64(2), true), u256.neg(u256.from64(1))) { Intrinsic.trap("-7%2") }
+  if !u256.eq(u256.sdivide(u256.from64(7), u256.neg(u256.from64(2)), true), u256.from64(1)) { Intrinsic.trap("7%-2") }
+}
+
+test fn modularArithmeticUsesFullWidth() {
+  // (2^256 - 1 + 2^256 - 1) mod 7: 2^256 mod 7 is 2, so the sum is 2 mod 7.
+  if !u256.eq(u256.addmod(max(), max(), u256.from64(7)), u256.from64(2)) { Intrinsic.trap("addmod") }
+  // (2^256 - 1)^2 mod 7 = 1.
+  if !u256.eq(u256.mulmod(max(), max(), u256.from64(7)), u256.from64(1)) { Intrinsic.trap("mulmod") }
+  // (2^256 - 1)^2 mod (2^256 - 2) = 1.
+  if !u256.eq(u256.mulmod(max(), max(), u256.sub(max(), u256.from64(1))), u256.from64(1)) { Intrinsic.trap("wide mulmod") }
+  if !u256.isZero(u256.mulmod(max(), max(), u256.zero())) { Intrinsic.trap("mod 0") }
+}
+
+test fn shiftsAndBytes() {
+  let one = u256.from64(1)
+  if !u256.eq(u256.opShl(u256.from64(255), one), word(0x8000000000000000, 0, 0, 0)) { Intrinsic.trap("shl 255") }
+  if !u256.isZero(u256.opShl(u256.from64(256), one)) { Intrinsic.trap("shl 256") }
+  if !u256.eq(u256.opShr(u256.from64(255), word(0x8000000000000000, 0, 0, 0)), one) { Intrinsic.trap("shr 255") }
+  if !u256.eq(u256.opSar(u256.from64(4), u256.neg(u256.from64(16))), u256.neg(one)) { Intrinsic.trap("sar") }
+  if !u256.eq(u256.opSar(u256.from64(300), u256.neg(one)), max()) { Intrinsic.trap("sar saturates") }
+  if !u256.eq(u256.opByte(u256.from64(31), u256.from64(0xab)), u256.from64(0xab)) { Intrinsic.trap("byte 31") }
+  if !u256.eq(u256.opSignExtend(u256.zero(), u256.from64(0xff)), max()) { Intrinsic.trap("signextend") }
+  if !u256.eq(u256.opSignExtend(u256.zero(), u256.from64(0x7f)), u256.from64(0x7f)) { Intrinsic.trap("signextend positive") }
+  if u256.clz(one) != 255 || u256.clz(u256.zero()) != 256 { Intrinsic.trap("clz") }
+}
+
+test fn exponentiation() {
+  let p = u256.exp(u256.from64(3), u256.from64(5))
+  if !u256.eq(p, u256.from64(243)) { Intrinsic.trap("3^5") }
+  if !u256.eq(u256.exp(u256.from64(2), u256.from64(255)), word(0x8000000000000000, 0, 0, 0)) { Intrinsic.trap("2^255") }
+  if !u256.isZero(u256.exp(u256.from64(2), u256.from64(256))) { Intrinsic.trap("2^256") }
+}
+
+test fn keccakVectors() {
+  if !u256.eq(keccak(emptyBytes(), 0), emptyHash()) { Intrinsic.trap("keccak of empty") }
+  let abc = keccak(ptrOf(b"abc"), 3)
+  if !u256.eq(abc, word(0x4e03657aea45a94f, 0xc7d47ba826c8d667, 0xc0d1e6e33a64a036, 0xec44f58fa12d6c45)) { Intrinsic.trap("keccak abc") }
+  let fox = b"The quick brown fox jumps over the lazy dog"
+  let h = keccak(ptrOf(fox), fox.length)
+  if !u256.eq(h, word(0x4d741b6f1eb29cb2, 0xa9b9911c82f56fa8, 0xd73b04959d3d9d22, 0x2895df6c0b28aa15)) { Intrinsic.trap("keccak fox") }
+}
+
+test fn emptyStateRoot() {
+  setup()
+  let world = newWorld(state.OSAKA, state.TIER_ADAPTIVE)
+  let mut wh = world
+  let root = stateRoot(mr(&mut wh))
+  freeWorld(world)
+  if !u256.eq(root, word(0x56e81f171bcc55a6, 0xff8345e692c0f86e, 0x5b48e01b996cadc0, 0x01622fb5e363b421)) { Intrinsic.trap("empty root") }
+}
+
+test fn contractAddressDerivation() {
+  let sender = word(0, 0x6ac7ea33, 0xf8831ea9dcc53393, 0xaaa88b25a785dbf0)
+  let made = createAddress(sender, 0)
+  if !u256.eq(made, word(0, 0xcd234a47, 0x1b72ba2f1ccf0a70, 0xfcaba648a5eecd8d)) { Intrinsic.trap("create address") }
+}
+
+test fn loopAgreesAcrossTiers() {
+  // i = 0; do { i += 1 } while (100 > i); return i
+  let code: [u8; 21] = [0x60, 0, 0x5b, 0x60, 1, 0x01, 0x80, 0x60, 100, 0x11, 0x60, 2, 0x57, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3]
+  let mut out = u256.zero()
+  let r = runAll(&code, &mut out)
+  if r.status != 1 { Intrinsic.trap("loop failed") }
+  if !u256.eq(out, u256.from64(100)) { Intrinsic.trap("loop result") }
+}
+
+test fn storageRoundTripAndGas() {
+  // SSTORE(1, 0x2a); SLOAD(1); MSTORE(0); RETURN(0, 32)
+  let code: [u8; 16] = [0x60, 0x2a, 0x60, 1, 0x55, 0x60, 1, 0x54, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xf3]
+  let mut out = u256.zero()
+  let r = runAll(&code, &mut out)
+  if r.status != 1 || !u256.eq(out, u256.from64(0x2a)) { Intrinsic.trap("storage value") }
+  // Six pushes (18) + cold SSTORE of a new slot (2100 + 20000) + warm SLOAD (100) + MSTORE (3)
+  // + one word of memory (3) + RETURN (0) = 22224.
+  if r.gas != 1000000 - 22224 { Intrinsic.trap("storage gas") }
+}
+
+test fn jumpIntoPushDataFails() {
+  // PUSH1 4, JUMP, PUSH1 0x5b, STOP: offset 4 is a 0x5b byte inside PUSH data.
+  let code: [u8; 6] = [0x60, 4, 0x56, 0x60, 0x5b, 0x00]
+  let mut out = u256.zero()
+  let r = runAll(&code, &mut out)
+  if r.status != 0 || r.gas != 0 { Intrinsic.trap("jump into push data must fail") }
+}
+
+test fn stackUnderflowAndInvalidOpcodeFail() {
+  let under: [u8; 1] = [0x01]
+  let mut out = u256.zero()
+  if runAll(&under, &mut out).status != 0 { Intrinsic.trap("underflow") }
+  let invalid: [u8; 1] = [0xfe]
+  if runAll(&invalid, &mut out).status != 0 { Intrinsic.trap("invalid") }
+}
+
+test fn revertReturnsGasAndData() {
+  // MSTORE(0, 7); REVERT(0, 32)
+  let code: [u8; 10] = [0x60, 7, 0x60, 0, 0x52, 0x60, 32, 0x60, 0, 0xfd]
+  let mut out = u256.zero()
+  let r = runAll(&code, &mut out)
+  if r.status != -1 || !u256.eq(out, u256.from64(7)) { Intrinsic.trap("revert") }
+  if r.gas != 1000000 - 18 { Intrinsic.trap("revert gas") }
+}
+
+test fn sha256PrecompileOfEmptyInput() {
+  // STATICCALL(gas, 2, 0, 0, 0, 32); RETURN(0, 32)
+  let code: [u8; 18] = [0x60, 32, 0x60, 0, 0x60, 0, 0x60, 0, 0x60, 2, 0x5a, 0xfa, 0x50, 0x60, 32, 0x60, 0, 0xf3]
+  let mut out = u256.zero()
+  let r = runAll(&code, &mut out)
+  if r.status != 1 { Intrinsic.trap("sha256 call") }
+  if !u256.eq(out, word(0xe3b0c44298fc1c14, 0x9afbf4c8996fb924, 0x27ae41e4649b934c, 0xa495991b7852b855)) { Intrinsic.trap("sha256 digest") }
+}
+
+test fn journalRevertsStorageAndWarmth() {
+  setup()
+  let world = newWorld(state.OSAKA, state.TIER_ADAPTIVE)
+  let mut wh = world
+  let w = mr(&mut wh)
+  let mut ah = account(&mut w, u256.from64(9))
+  let a = mr(&mut ah)
+  let mut sh = slot(&mut w, &mut a, u256.from64(1))
+  let s = mr(&mut sh)
+  s.v = u256.from64(5)
+  let mark = w.undo
+  state.saveU256(&mut w, &mut s.v)
+  s.v = u256.from64(6)
+  if state.warmSlot(&mut w, &mut s) { Intrinsic.trap("slot starts cold") }
+  if state.warmAccount(&mut w, &mut a) { Intrinsic.trap("account starts cold") }
+  state.revert(&mut w, mark)
+  let restored = u256.eq(s.v, u256.from64(5)) && s.warm == 0 && (a.flags & state.WARM) == 0
+  freeWorld(world)
+  if !restored { Intrinsic.trap("journal revert") }
+}

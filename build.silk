@@ -1,0 +1,29 @@
+import silk.build.plan { Library, Plan }
+import silk.build.step { sourcePath }
+
+// The interpreter is Silk. The C sources are the host shim (arguments, files, JSON, workers) and
+// the cryptographic precompiles, which link the prebuilt libraries in /opt/evm-deps.
+static fn make() -> Plan {
+  let mut plan = Plan.empty()
+  plan = Plan.compileNative(plan, "c", sourcePath("native/host.c"), &["-O2"], &[Plan.archivePath("evm_deps", "include")])
+  plan = Plan.compileNative(
+    plan,
+    "c",
+    sourcePath("native/precompiles.c"),
+    &["-O2", "-Wno-deprecated-declarations"],
+    &[Plan.archivePath("evm_deps", "include")],
+  )
+  plan = Plan.linkArchive(plan, Plan.archivePath("evm_deps", "lib/libckzg.a"))
+  plan = Plan.linkArchive(plan, Plan.archivePath("evm_deps", "lib/libblst.a"))
+  plan = Plan.linkArchive(plan, Plan.archivePath("evm_deps", "lib/libsecp256k1.a"))
+  plan = Plan.linkArchive(plan, Plan.archivePath("evm_deps", "lib/libmcl.a"))
+  plan = Plan.linkArchive(plan, Plan.archivePath("evm_deps", "lib/libyyjson.a"))
+  plan = Plan.linkLibrary(plan, "crypto", Library.dynamicSearch())
+  plan = Plan.linkLibrary(plan, "gmp", Library.dynamicSearch())
+  plan = Plan.linkLibrary(plan, "stdc++", Library.dynamicSearch())
+  plan = Plan.linkLibrary(plan, "pthread", Library.dynamicSearch())
+  plan = Plan.linkLibrary(plan, "m", Library.dynamicSearch())
+  return plan
+}
+
+pub const PLAN: Plan = make()

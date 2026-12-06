@@ -1,0 +1,430 @@
+//! Per-fork opcode facts and the Tier 1 analyzer.
+//!
+//! The analyzer makes one pass over a contract and writes a compact dispatch schedule: 8-byte
+//! items grouped into basic blocks. Each block starts with a BEGIN item that checks the stack
+//! bounds of the whole block and charges all of its static gas at once. Common opcode sequences
+//! become one fused item, and a jump whose target is a PUSH constant is resolved to the item index
+//! of its destination block.
+
+import silk.core.ownership { Copy }
+import silk.mem.pointer { Pointer }
+import silk.num.u64
+import silk.num.u32
+import silk.num.u16
+import silk.num.u8
+import silk.num.usize
+import silk.num.i64
+import silk.num.i16
+import base { mr, rb, rw, ww, r32, w32, manyOf, oneOf, sizeOf, loadBe, shl, shr }
+import base
+import state { Arena, Schedule, alloc }
+import u256 { U256 }
+import u256
+
+/// Handler ids. Ids below 256 are plain opcodes.
+pub const H_BEGIN: u64 = 256
+pub const H_PUSH: u64 = 257
+pub const H_PUSH64: u64 = 258
+pub const H_PUSH256: u64 = 259
+pub const H_POPN: u64 = 260
+pub const H_JUMP_S: u64 = 261
+pub const H_JUMPI_S: u64 = 262
+pub const H_ISZERO_JUMPI: u64 = 263
+pub const H_LT_JUMPI: u64 = 264
+pub const H_GT_JUMPI: u64 = 265
+pub const H_EQ_JUMPI: u64 = 266
+pub const H_MASK160: u64 = 267
+pub const H_DUP2_MSTORE: u64 = 268
+pub const H_PUSH_MLOAD: u64 = 269
+pub const H_PUSH_MSTORE: u64 = 270
+pub const H_SWAP1_POP: u64 = 271
+pub const H_FAIL: u64 = 272
+pub const H_IMM_ADD: u64 = 273
+pub const H_IMM_SUB: u64 = 274
+pub const H_IMM_MUL: u64 = 275
+pub const H_IMM_AND: u64 = 276
+pub const H_IMM_OR: u64 = 277
+pub const H_IMM_SHL: u64 = 278
+pub const H_IMM_SHR: u64 = 279
+pub const H_IMM_LT: u64 = 280
+pub const H_IMM_GT: u64 = 281
+pub const H_IMM_EQ: u64 = 282
+pub const H_IMM_DIV: u64 = 283
+
+/// A map entry for a code offset that does not start a block.
+pub const UNSEEN: u32 = 0xffffffff
+
+/// Code longer than this stays in Tier 0.
+pub const MAX_SCHEDULED: usize = 49152
+
+/// `need` of an opcode the fork does not define.
+pub const INVALID: u64 = 0xffff
+
+/// Stack and gas facts of one opcode on one fork. The opcode is legal at depth `n` when
+/// `n - need <= span` as unsigned values.
+pub struct OpInfo {
+  pub need: u16,
+  pub span: u16,
+  pub cost: u16,
+  pub delta: i16,
+}
+impl Copy for OpInfo {}
+
+fn cost(op: u64) -> u64 {
+  return match op {
+    0x60..=0x9f => 3
+    0x01 | 0x03 | 0x10..=0x1d | 0x35 | 0x37 | 0x39 | 0x3e | 0x51..=0x53 | 0x5e | 0x49 => 3
+    0x02 | 0x04..=0x07 | 0x0b | 0x1e | 0x47 => 5
+    0x08 | 0x09 | 0x56 => 8
+    0x0a | 0x57 => 10
+    0x20 => 30
+    0x30 | 0x32..=0x34 | 0x36 | 0x38 | 0x3a | 0x3d | 0x41..=0x46 | 0x48 | 0x4a | 0x50 | 0x58..=0x5a | 0x5f => 2
+    0x40 => 20
+    0x5b => 1
+    0x5c | 0x5d => 100
+    0xf0 | 0xf5 => 32000
+    _ => 0
+  }
+}
+
+/// Packs words popped, words pushed and the first fork that has the opcode as
+/// `in | out << 8 | since << 16`, or returns 0xffffffff for an undefined opcode.
+fn shape(op: u64) -> u64 {
+  let s: u64 = match op {
+    0x00 | 0x5b => 0
+    0x01..=0x07 | 0x0a | 0x0b | 0x10..=0x14 | 0x16..=0x18 | 0x1a | 0x20 => 2 | 0x100
+    0x1b..=0x1d => 2 | 0x100 | 0x50000
+    0x08 | 0x09 => 3 | 0x100
+    0x15 | 0x19 | 0x31 | 0x35 | 0x3b | 0x40 | 0x51 | 0x54 => 1 | 0x100
+    0x1e => 1 | 0x100 | 0xe0000
+    0x30 | 0x32..=0x34 | 0x36 | 0x38 | 0x3a | 0x41..=0x45 | 0x58..=0x5a | 0x60..=0x7f => 0x100
+    0x37 | 0x39 => 3
+    0x3c => 4
+    0x3d => 0x100 | 0x40000
+    0x3e => 3 | 0x40000
+    0x3f => 1 | 0x100 | 0x50000
+    0x46 | 0x47 => 0x100 | 0x70000
+    0x48 => 0x100 | 0x90000
+    0x49 | 0x5c => 1 | 0x100 | 0xc0000
+    0x4a => 0x100 | 0xc0000
+    0x50 | 0x56 | 0xff => 1
+    0x52 | 0x53 | 0x55 | 0x57 | 0xf3 => 2
+    0x5d => 2 | 0xc0000
+    0x5e => 3 | 0xc0000
+    0x5f => 0x100 | 0xb0000
+    0x80..=0x8f => (op - 0x7f) | ((op - 0x7e) * 256)
+    0x90..=0x9f => (op - 0x8e) | ((op - 0x8e) * 256)
+    0xa0..=0xa4 => op - 0xa0 + 2
+    0xf0 => 3 | 0x100
+    0xf1 | 0xf2 => 7 | 0x100
+    0xf4 => 6 | 0x100 | 0x10000
+    0xf5 => 4 | 0x100 | 0x50000
+    0xfa => 6 | 0x100 | 0x40000
+    0xfd => 2 | 0x40000
+    _ => 0xffffffff
+  }
+  return s
+}
+
+fn opsBase() -> [*]mut OpInfo {
+  unsafe {
+    return Pointer.assumeManyMut(Intrinsic.pointerReinterpret<*mut [OpInfo; 3840], *mut OpInfo>(Intrinsic.processSlot<[OpInfo; 3840]>()))
+  }
+}
+
+fn readyFlag() -> *mut u64 { return Intrinsic.processSlot<u64>() }
+
+/// Builds the per-fork opcode tables once per process.
+pub fn initTables() -> () {
+  if unsafe Pointer.read(readyFlag()) != 0 { return () }
+  let ops = opsBase()
+  let mut h: u64 = 0
+  while h <= 14 {
+    let mut op: u64 = 0
+    while op < 256 {
+      let s = shape(op)
+      let at = u64.toUsize(h * 256 + op)
+      let mut entry = OpInfo { need: 0xffff, span: 0, cost: 0, delta: 0 }
+      if s != 0xffffffff && h >= shr(s, 16) {
+        let ins = s & 0xff
+        let outs = shr(s, 8) & 0xff
+        let grow: u64 = if outs > ins { outs - ins } else { 0 }
+        let limit = 1024 - grow
+        entry = OpInfo {
+          need: u64.toU16(ins),
+          span: u64.toU16(limit - ins),
+          cost: u64.toU16(cost(op)),
+          delta: i64.toI16(u64.toI64(outs) - u64.toI64(ins)),
+        }
+      }
+      unsafe { Pointer.write(Pointer.atMut(ops, at), entry) }
+      op = op + 1
+    }
+    h = h + 1
+  }
+  unsafe { Pointer.write(readyFlag(), 1) }
+}
+
+/// The 256-entry opcode table of a fork.
+@inlineAlways
+pub fn opTable(fork: u32) -> [*]const OpInfo {
+  unsafe { return Pointer.assumeMany(Pointer.at(opsBase(), u32.toUsize(fork) * 256)) }
+}
+
+/// The facts of opcode `op` in a fork table.
+@inlineAlways
+pub fn info(tab: [*]const OpInfo, op: usize) -> OpInfo {
+  unsafe { return Pointer.read(Pointer.at(tab, op)) }
+}
+
+/// Reads a PUSH immediate of `len` bytes at `at`, zero-filling bytes past the end of the code.
+pub fn immediate(code: [*]const u8, n: usize, at: usize, len: usize) -> U256 {
+  if len <= 8 && at + 8 <= n {
+    return u256.from64(shr(loadBe(code, at), usize.toU64(64 - 8 * len)))
+  }
+  if at + len <= n { return u256.loadN(base.off(code, at), len) }
+  let mut r = u256.zero()
+  let mut i: usize = 0
+  while i < len {
+    let byte: u64 = if at + i < n { u8.toU64(rb(code, at + i)) } else { 0 }
+    let bit = usize.toU64(8 * (len - 1 - i))
+    let v = shl(byte, bit % 64)
+    match bit / 64 {
+      0 => { r.a = r.a | v }
+      1 => { r.b = r.b | v }
+      2 => { r.c = r.c | v }
+      _ => { r.d = r.d | v }
+    }
+    i = i + 1
+  }
+  return r
+}
+
+/// The handler that fuses `PUSH imm` with the following opcode, or 0.
+fn fusedImm(op: u64) -> u64 {
+  return match op {
+    0x01 => H_IMM_ADD
+    0x03 => H_IMM_SUB
+    0x02 => H_IMM_MUL
+    0x16 => H_IMM_AND
+    0x17 => H_IMM_OR
+    0x1b => H_IMM_SHL
+    0x1c => H_IMM_SHR
+    0x10 => H_IMM_LT
+    0x11 => H_IMM_GT
+    0x14 => H_IMM_EQ
+    0x04 => H_IMM_DIV
+    _ => 0
+  }
+}
+
+@inlineAlways
+fn item(h: u64, a: u64, b: u64) -> u64 { return h | shl(a, 16) | shl(b, 32) }
+
+/// These opcodes read the gas counter or leave the frame, so each one is the last item of its
+/// block and runs after the block's whole static charge.
+fn endsBlock(op: u64) -> bool {
+  return op == 0x00 || op == 0x55 || op == 0x56 || op == 0x57 || op == 0x5a || op >= 0xf0
+}
+
+/// Working state of one analysis pass.
+struct Pass {
+  items: [*]mut u64,
+  out: usize,
+  /// Index of the open block's BEGIN item, or 0 when no block is open.
+  block: usize,
+  need: i64,
+  peak: i64,
+  delta: i64,
+  gas: u64,
+  tab: [*]const OpInfo,
+}
+
+@inlineAlways
+fn open(p: &mut Pass) -> () {
+  if p.block == 0 {
+    p.block = p.out
+    p.out = p.out + 1
+    p.need = 0
+    p.peak = 0
+    p.delta = 0
+    p.gas = 0
+  }
+}
+
+fn close(p: &mut Pass) -> () {
+  if p.block != 0 {
+    let need: u64 = if p.need > 1024 { 1025 } else { i64.toU64(p.need) }
+    let peak: u64 = if p.peak > 1024 { 1025 } else { i64.toU64(p.peak) }
+    ww(p.items, p.block, item(H_BEGIN, need, p.gas | shl(peak, 20)))
+    p.block = 0
+  }
+}
+
+@inlineAlways
+fn use(p: &mut Pass, op: u64) -> () {
+  let q = info(p.tab, u64.toUsize(op))
+  let need = u16.toI64(q.need) - p.delta
+  if need > p.need { p.need = need }
+  p.delta = p.delta + i16.toI64(q.delta)
+  if p.delta > p.peak { p.peak = p.delta }
+  p.gas = p.gas + u16.toU64(q.cost)
+}
+
+@inlineAlways
+fn emit(p: &mut Pass, h: u64, a: u64, b: u64) -> () {
+  ww(p.items, p.out, item(h, a, b))
+  p.out = p.out + 1
+}
+
+@inlineAlways
+fn valid(p: &Pass, op: u64) -> bool {
+  return u16.toU64(info(p.tab, u64.toUsize(op)).need) != INVALID
+}
+
+/// Compiles `code` for `fork`. The schedule lives in `arena`.
+pub fn compile(arena: &mut Arena, code: [*]const u8, n: usize, fork: u32) -> *mut Schedule {
+  let made = oneOf<Schedule>(alloc(&mut arena, sizeOf<Schedule>()))
+  let mut sh = made
+  let s = mr(&mut sh)
+  let cap = 3 * n + 16
+  s.items = manyOf<u64>(alloc(&mut arena, cap * 8))
+  s.map = manyOf<u32>(alloc(&mut arena, (n + 1) * 4))
+  let fix = manyOf<u32>(alloc(&mut arena, (n + 2) * 4))
+  let mut fixes: usize = 0
+  let mut i: usize = 0
+  while i <= n {
+    w32(s.map, i, UNSEEN)
+    i = i + 1
+  }
+  let mut p = Pass { items: s.items, out: 1, block: 0, need: 0, peak: 0, delta: 0, gas: 0, tab: opTable(fork) }
+  // Item 0 is where every invalid static jump lands.
+  ww(s.items, 0, item(H_FAIL, 0, 0))
+  let mut pc: usize = 0
+  while pc < n {
+    let op = u8.toU64(rb(code, pc))
+    if op == 0x5b {
+      close(&mut p)
+      open(&mut p)
+      w32(s.map, pc, usize.toU32(p.block))
+      p.gas = 1
+      pc = pc + 1
+      continue
+    }
+    // The gas field of a block header holds 20 bits.
+    if p.gas > 900000 { close(&mut p) }
+    open(&mut p)
+    if !valid(&p, op) {
+      emit(&mut p, H_FAIL, 0, 0)
+      close(&mut p)
+      pc = pc + 1
+      continue
+    }
+    let nb: u64 = if pc + 1 < n { u8.toU64(rb(code, pc + 1)) } else { 0 }
+    if op >= 0x60 && op <= 0x7f {
+      let len = u64.toUsize(op - 0x5f)
+      let next = pc + 1 + len
+      let imm = immediate(code, n, pc + 1, len)
+      let after: u64 = if next < n { u8.toU64(rb(code, next)) } else { 0 }
+      let small = u256.fits64(imm) && imm.a <= 0xffffffff
+      // A static target: a code offset now, patched to an item index after the pass.
+      let dest: u64 = if small && imm.a < usize.toU64(n) { imm.a } else { usize.toU64(n) }
+      use(&mut p, op)
+      pc = next + 1
+      if after == 0x56 {
+        use(&mut p, after)
+        w32(fix, fixes, usize.toU32(p.out))
+        fixes = fixes + 1
+        emit(&mut p, H_JUMP_S, 0, dest)
+        close(&mut p)
+      } else if after == 0x57 {
+        use(&mut p, after)
+        w32(fix, fixes, usize.toU32(p.out))
+        fixes = fixes + 1
+        emit(&mut p, H_JUMPI_S, 0, dest)
+        close(&mut p)
+      } else if small && fusedImm(after) != 0 && valid(&p, after) {
+        use(&mut p, after)
+        emit(&mut p, fusedImm(after), 0, imm.a)
+      } else if small && after == 0x51 {
+        use(&mut p, after)
+        emit(&mut p, H_PUSH_MLOAD, 0, imm.a)
+      } else if small && after == 0x52 {
+        use(&mut p, after)
+        emit(&mut p, H_PUSH_MSTORE, 0, imm.a)
+      } else if after == 0x16 && imm.a == 0xffffffffffffffff && imm.b == 0xffffffffffffffff && imm.c == 0xffffffff && imm.d == 0 {
+        use(&mut p, after)
+        emit(&mut p, H_MASK160, 0, 0)
+      } else {
+        pc = next
+        if small {
+          emit(&mut p, H_PUSH, 0, imm.a)
+        } else if u256.fits64(imm) {
+          emit(&mut p, H_PUSH64, 0, 0)
+          ww(p.items, p.out, imm.a)
+          p.out = p.out + 1
+        } else {
+          emit(&mut p, H_PUSH256, 0, 0)
+          ww(p.items, p.out, imm.a)
+          ww(p.items, p.out + 1, imm.b)
+          ww(p.items, p.out + 2, imm.c)
+          ww(p.items, p.out + 3, imm.d)
+          p.out = p.out + 4
+        }
+      }
+    } else if (op == 0x10 || op == 0x11 || op == 0x14 || op == 0x15) && nb >= 0x60 && nb <= 0x7f && pc + u64.toUsize(nb) - 0x5d < n && rb(code, pc + u64.toUsize(nb) - 0x5d) == 0x57 {
+      let len = u64.toUsize(nb - 0x5f)
+      let target = u256.loadN(base.off(code, pc + 2), len)
+      let dest: u64 = if u256.fits64(target) && target.a < usize.toU64(n) { target.a } else { usize.toU64(n) }
+      use(&mut p, op)
+      use(&mut p, nb)
+      use(&mut p, 0x57)
+      w32(fix, fixes, usize.toU32(p.out))
+      fixes = fixes + 1
+      let h: u64 = if op == 0x15 { H_ISZERO_JUMPI } else if op == 0x10 { H_LT_JUMPI } else if op == 0x11 { H_GT_JUMPI } else { H_EQ_JUMPI }
+      emit(&mut p, h, 0, dest)
+      pc = pc + len + 3
+      close(&mut p)
+    } else if op == 0x81 && nb == 0x52 {
+      use(&mut p, op)
+      use(&mut p, nb)
+      emit(&mut p, H_DUP2_MSTORE, 0, 0)
+      pc = pc + 2
+    } else if op == 0x90 && nb == 0x50 {
+      use(&mut p, op)
+      use(&mut p, nb)
+      emit(&mut p, H_SWAP1_POP, 0, 0)
+      pc = pc + 2
+    } else if op == 0x50 {
+      let mut k: u64 = 0
+      while pc < n && rb(code, pc) == 0x50 && k < 1000 {
+        use(&mut p, 0x50)
+        pc = pc + 1
+        k = k + 1
+      }
+      if k == 1 { emit(&mut p, 0x50, 0, 0) } else { emit(&mut p, H_POPN, k, 0) }
+    } else {
+      use(&mut p, op)
+      emit(&mut p, op, 0, usize.toU64(pc))
+      pc = pc + 1
+      if endsBlock(op) || op == 0xf3 || op == 0xfd || op == 0xff { close(&mut p) }
+    }
+  }
+  // Running off the end of the code is STOP.
+  emit(&mut p, 0x00, 0, 0)
+  close(&mut p)
+  if p.out > cap { base.fatal(b"schedule overflow") }
+  // Resolve static jump targets to item indexes. An invalid target lands on item 0.
+  i = 0
+  while i < fixes {
+    let at = u32.toUsize(r32(fix, i))
+    let it = rw(s.items, at)
+    let target = u64.toUsize(shr(it, 32))
+    let m = r32(s.map, target)
+    let to: u64 = if m == UNSEEN { 0 } else { u32.toU64(m) }
+    ww(s.items, at, (it & 0xffffffff) | shl(to, 32))
+    i = i + 1
+  }
+  s.count = p.out
+  return made
+}

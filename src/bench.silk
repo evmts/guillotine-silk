@@ -1,0 +1,236 @@
+//! The cross-EVM benchmark runner. Its command line and JSON line match the Zig
+//! `guillotine-compare` runner, so the same harness drives both.
+//!
+//! `guillotine-silk-bench --workload <path.json> --engine guillotine-silk --mode <cold|warm>
+//!  --warmup <N> --min-samples <N> --max-samples <N> --target-ms <N>`
+
+import silk.mem.pointer { Pointer }
+import silk.num.u64
+import silk.num.i64
+import silk.num.usize
+import base { J, Bytes, mr, nn, rw, ww, noBytes, manyOf, h_argc, h_argv, h_getenv, h_json_read, h_json_root, h_now_ns, h_alloc, h_sort_u64, h_cmp, cstrEq, bytesEq }
+import base
+import u256
+import state { World, newWorld, freeWorld, account, codeHash }
+import state
+import analysis { compile, MAX_SCHEDULED }
+import json
+import tx { initAccount, prepare, floorGas }
+import vm { Frame, Result, newFrame, invoke }
+import fmt { newOut, put, putBytes, putU64, putHex, flush, parseInt }
+
+/// Loads the workload's block, accounts and transaction into `w` and fills the top-level frame.
+/// With a cache world, accounts inherit its schedules and heat.
+fn setup(w: &mut World, root: ?*mut J, cache: ?*mut World, f: &mut Frame) -> () {
+  let txn = json.get(root, b"tx")
+  let block = json.get(root, b"block")
+  w.origin = json.num(json.get(txn, b"caller"))
+  w.price = json.num(json.get(txn, b"gas_price"))
+  w.chain = json.num(json.get(block, b"chain_id"))
+  w.time = json.num(json.get(block, b"timestamp"))
+  w.number = json.num(json.get(block, b"number"))
+  w.limit = json.num(json.get(block, b"gas_limit"))
+  w.coinbase = json.num(json.get(block, b"coinbase"))
+  w.base = json.num(json.get(block, b"basefee"))
+  w.random = json.num(json.get(block, b"prevrandao"))
+  w.blobbase = u256.from64(1)
+  let it = json.iter(json.get(root, b"accounts"))
+  while true {
+    let mut unused = Pointer.null<J>()
+    let v = json.next(it, &mut unused)
+    if Pointer.isNull(v) { break }
+    let addr = json.num(json.get(v, b"address"))
+    initAccount(&mut w, addr, v)
+    let mut dh = account(&mut w, addr)
+    let dst = mr(&mut dh)
+    // A state database stores each account's code hash. Derive it here, outside the timed region.
+    drop codeHash(&mut dst)
+    if !Pointer.isNull(cache) {
+      let mut ch = nn(cache)
+      let mut sh = account(mr(&mut ch), addr)
+      let src = mr(&mut sh)
+      dst.schedule = src.schedule
+      dst.heat = src.heat
+    }
+  }
+  let to = json.num(json.get(txn, b"to"))
+  let data = json.hexBytes(&mut w.arena, json.get(txn, b"input"))
+  let limit = u64.toI64(json.num(json.get(txn, b"gas_limit")).a)
+  let intrinsic = prepare(&mut w, to, data, json.get(txn, b"access_list"), false)
+  f.me = account(&mut w, to)
+  f.caller = w.origin
+  f.input = data.p
+  f.inputLen = data.n
+  f.value = json.num(json.get(txn, b"value"))
+  f.gas = limit - intrinsic
+}
+
+/// Executes the prepared call and settles refunds and the calldata floor. The result's gas is
+/// what the transaction leaves of `limit`.
+fn call(w: &mut World, f: &mut Frame, limit: i64) -> Result {
+  if f.gas < 0 { return Result { status: 0, gas: 0, out: noBytes() } }
+  let mut th = f.me
+  let target = mr(&mut th).addr
+  let input = Bytes { p: f.input, n: f.inputLen }
+  let mut r = invoke(&mut w, &mut f, target, 0xf1)
+  let mut used = limit - r.gas
+  let cap = used / 5
+  let refunded: i64 = if w.refund < cap { w.refund } else { cap }
+  used = used - refunded
+  if w.fork >= state.PRAGUE {
+    let floor = floorGas(input)
+    if floor > used { used = floor }
+  }
+  r.gas = limit - used
+  return r
+}
+
+fn sameResult(x: &Result, y: &Result) -> bool {
+  if x.status != y.status || x.gas != y.gas || x.out.n != y.out.n { return false }
+  return unsafe h_cmp(x.out.p, y.out.p, x.out.n) == 0
+}
+
+/// Gives every contract the reference run touched a schedule, so warm samples start in Tier 1.
+fn scheduleAll(w: &mut World) -> () {
+  let mut i: usize = 0
+  while i < 1024 {
+    let mut cur = w.accounts[i]
+    while !Pointer.isNull(cur) {
+      let mut ah = nn(cur)
+      let a = mr(&mut ah)
+      cur = a.next
+      if a.heat != 0 && Pointer.isNull(a.schedule) && a.codeLen != 0 && a.codeLen <= MAX_SCHEDULED {
+        a.schedule = compile(&mut w.arena, a.code, a.codeLen, w.fork)
+      }
+    }
+    i = i + 1
+  }
+}
+
+pub fn benchMain() -> i32 {
+  let argc = unsafe h_argc()
+  let mut path: [*]const u8 = base.emptyBytes()
+  let mut hasPath = false
+  let mut cold = false
+  let mut min: i64 = 15
+  let mut max: i64 = 200
+  let mut warm: i64 = 20
+  let mut target: i64 = 1500
+  let mut i: i32 = 1
+  while i < argc {
+    if i + 1 >= argc { return 2 }
+    let k = unsafe h_argv(i)
+    let v = unsafe h_argv(i + 1)
+    if cstrEq(k, b"--workload") {
+      path = v
+      hasPath = true
+    } else if cstrEq(k, b"--engine") {
+      if !cstrEq(v, b"guillotine-silk") { return 2 }
+    } else if cstrEq(k, b"--mode") {
+      if cstrEq(v, b"cold") {
+        cold = true
+      } else if !cstrEq(v, b"warm") {
+        return 2
+      }
+    } else {
+      let x = parseInt(v)
+      if x < 0 { return 2 }
+      if cstrEq(k, b"--warmup") {
+        warm = x
+      } else if cstrEq(k, b"--min-samples") {
+        min = x
+      } else if cstrEq(k, b"--max-samples") {
+        max = x
+      } else if cstrEq(k, b"--target-ms") {
+        target = x
+      } else {
+        return 2
+      }
+    }
+    i = i + 2
+  }
+  if !hasPath || min < 1 || max < min { return 2 }
+  let mut tier = state.TIER_ADAPTIVE
+  let forced = unsafe h_getenv(base.ptrOf(b"GUILLOTINE_SILK_TIER\0"))
+  if !Pointer.isNullMany(forced) {
+    let text = unsafe Intrinsic.pointerRequalify<?[*]const u8, [*]const u8>(forced)
+    if cstrEq(text, b"0") { tier = state.TIER_FORCE0 }
+    if cstrEq(text, b"1") { tier = state.TIER_FORCE1 }
+  }
+  let doc = unsafe h_json_read(path)
+  if Pointer.isNull(doc) { return 2 }
+  let root = unsafe h_json_root(nn(doc))
+  let name = json.str(json.get(root, b"name"))
+  let forkName = json.str(json.get(root, b"hardfork"))
+  if name.n == 0 || !json.has(json.get(root, b"tx")) || !json.has(json.get(root, b"accounts")) { return 2 }
+  let mut fork = state.OSAKA
+  if bytesEq(forkName, b"CANCUN") {
+    fork = state.CANCUN
+  } else if bytesEq(forkName, b"PRAGUE") {
+    fork = state.PRAGUE
+  } else if !bytesEq(forkName, b"OSAKA") {
+    return 2
+  }
+  let limit = u64.toI64(json.num(json.get(json.get(root, b"tx"), b"gas_limit")).a)
+  let cacheWorld = newWorld(fork, tier)
+  let mut cacheH = cacheWorld
+  let cache = mr(&mut cacheH)
+  let mut first = newFrame(account(&mut cache, u256.zero()))
+  setup(&mut cache, root, Pointer.null<World>(), &mut first)
+  let reference = call(&mut cache, &mut first, limit)
+  // Warm runs keep schedules across samples, as a node keeps analysed code across blocks.
+  if tier != state.TIER_FORCE0 { scheduleAll(&mut cache) }
+  let samples = manyOf<u64>(unsafe h_alloc(i64.toUsize(max) * 8 + 8))
+  let mut n: usize = 0
+  let mut total: u64 = 0
+  let mut round: i64 = 0 - warm
+  while round < max {
+    let world = newWorld(fork, tier)
+    let mut wh = world
+    let w = mr(&mut wh)
+    let mut f = newFrame(account(&mut w, u256.zero()))
+    let shared: ?*mut World = if cold { Pointer.null<World>() } else { cacheWorld }
+    setup(&mut w, root, shared, &mut f)
+    let start = unsafe h_now_ns()
+    let r = call(&mut w, &mut f, limit)
+    let took = unsafe h_now_ns() - start
+    if !sameResult(&r, &reference) {
+      base.err(b"inconsistent execution\n")
+      return 1
+    }
+    freeWorld(world)
+    if round >= 0 {
+      ww(samples, n, took)
+      n = n + 1
+      total = total + took
+      if usize.toI64(n) >= min && total >= i64.toU64(target) * 1000000 { break }
+    }
+    round = round + 1
+  }
+  unsafe h_sort_u64(samples, n)
+  let median = (rw(samples, n / 2) + rw(samples, (n - 1) / 2)) / 2
+  let mut o = newOut()
+  put(&mut o, b"{\"status\":\"ok\",\"engine\":\"guillotine-silk\",\"workload\":\"")
+  putBytes(&mut o, name)
+  put(&mut o, b"\",\"mode\":\"")
+  if cold { put(&mut o, b"cold") } else { put(&mut o, b"warm") }
+  put(&mut o, b"\",\"success\":")
+  if reference.status == 1 { put(&mut o, b"true") } else { put(&mut o, b"false") }
+  put(&mut o, b",\"gas_used\":")
+  putU64(&mut o, i64.toU64(limit - reference.gas))
+  put(&mut o, b",\"output_hex\":\"0x")
+  putHex(&mut o, reference.out)
+  put(&mut o, b"\",\"samples\":")
+  putU64(&mut o, usize.toU64(n))
+  put(&mut o, b",\"median_ns\":")
+  putU64(&mut o, median)
+  put(&mut o, b",\"mean_ns\":")
+  putU64(&mut o, total / usize.toU64(n))
+  put(&mut o, b",\"min_ns\":")
+  putU64(&mut o, rw(samples, 0))
+  put(&mut o, b",\"p95_ns\":")
+  putU64(&mut o, rw(samples, (95 * n - 1) / 100))
+  put(&mut o, b"}\n")
+  flush(&mut o, 1)
+  return 0
+}

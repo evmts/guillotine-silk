@@ -1,0 +1,502 @@
+//! World state: a pooled bump arena, the account table, per-account flat slot tables with stable
+//! slot addresses, and the undo journal that reverts any of them.
+//!
+//! Nothing here is garbage collected or reference counted. A world owns one arena; clearing the
+//! arena returns its chunks to a process pool, so the next transaction reuses pages that are
+//! already mapped.
+
+import silk.mem.pointer { Pointer }
+import silk.num.u64
+import silk.num.u32
+import silk.num.usize
+import base
+import base { mr, nn, ww, h_alloc_raw, h_free, h_copy, h_zero, manyOf, oneOf, bytesOf, sizeOf, emptyBytes, Bytes, wmul, shr }
+import u256 { U256 }
+import u256
+import keccak { keccak, emptyHash }
+
+pub const FRONTIER: u32 = 0
+pub const HOMESTEAD: u32 = 1
+pub const TANGERINE: u32 = 2
+pub const SPURIOUS: u32 = 3
+pub const BYZANTIUM: u32 = 4
+pub const CONSTANTINOPLE: u32 = 5
+pub const PETERSBURG: u32 = 6
+pub const ISTANBUL: u32 = 7
+pub const BERLIN: u32 = 8
+pub const LONDON: u32 = 9
+pub const PARIS: u32 = 10
+pub const SHANGHAI: u32 = 11
+pub const CANCUN: u32 = 12
+pub const PRAGUE: u32 = 13
+pub const OSAKA: u32 = 14
+
+/// Account flag bits. The whole word is journaled as one unit.
+pub const EXISTS: u64 = 1
+pub const WARM: u64 = 2
+pub const CREATED: u64 = 4
+pub const DESTROYED: u64 = 8
+pub const TOUCHED: u64 = 16
+
+/// Tier policy: pick per code region by heat, never compile, or compile on first use.
+pub const TIER_ADAPTIVE: u32 = 0
+pub const TIER_FORCE0: u32 = 1
+pub const TIER_FORCE1: u32 = 2
+
+const CHUNK: usize = 65536
+const CLASSES: usize = 12
+const POOL_LIMIT: usize = 67108864
+
+/// The header of one arena chunk. The payload starts 64 bytes after the header.
+pub struct Chunk {
+  pub next: ?*mut Chunk,
+  pub used: usize,
+  pub size: usize,
+}
+
+/// A bump allocator over pooled chunks.
+pub struct Arena {
+  pub head: ?*mut Chunk,
+}
+
+/// Freed chunks, one list per power-of-two size class.
+struct Pool {
+  lists: [?*mut Chunk; 12],
+  pooled: usize,
+}
+
+fn pool() -> *mut Pool { return Intrinsic.processSlot<Pool>() }
+
+fn chunkOf(n: usize) -> *mut Chunk {
+  let mut size = CHUNK
+  let mut k: usize = 0
+  while size < n {
+    size = size * 2
+    k = k + 1
+  }
+  let mut ph = pool()
+  let p = mr(&mut ph)
+  if k < CLASSES && !Pointer.isNull(p.lists[k]) {
+    let found = nn(p.lists[k])
+    let mut ch = found
+    let c = mr(&mut ch)
+    p.lists[k] = c.next
+    p.pooled = p.pooled - size
+    c.used = 0
+    c.size = size
+    return found
+  }
+  let raw = unsafe h_alloc_raw(64 + size)
+  let fresh = oneOf<Chunk>(raw)
+  let mut fh = fresh
+  let f = mr(&mut fh)
+  f.next = Pointer.null<Chunk>()
+  f.used = 0
+  f.size = size
+  return fresh
+}
+
+@inlineAlways
+fn chunkData(c: *mut Chunk) -> [*]mut u8 {
+  unsafe { return Pointer.assumeManyMut(Pointer.atMut(bytesOf<Chunk>(c), 64)) }
+}
+
+/// Returns `n` bytes of 64-byte aligned storage with unspecified contents.
+pub fn alloc(a: &mut Arena, n0: usize) -> [*]mut u8 {
+  let n = (n0 + 63) & ~63
+  if !Pointer.isNull(a.head) {
+    let head = nn(a.head)
+    let mut ch = head
+    let c = mr(&mut ch)
+    if n <= c.size - c.used {
+      let at = c.used
+      c.used = at + n
+      unsafe { return Pointer.assumeManyMut(Pointer.atMut(chunkData(head), at)) }
+    }
+  }
+  return allocSlow(&mut a, n)
+}
+
+@inlineNever
+fn allocSlow(a: &mut Arena, n: usize) -> [*]mut u8 {
+  let fresh = chunkOf(n)
+  let mut fh = fresh
+  let f = mr(&mut fh)
+  if !Pointer.isNull(a.head) && n >= CHUNK / 4 {
+    // A large block gets its own chunk behind the head, which keeps serving small requests.
+    let mut hh = nn(a.head)
+    let h = mr(&mut hh)
+    f.next = h.next
+    h.next = fresh
+  } else {
+    f.next = a.head
+    a.head = fresh
+  }
+  f.used = n
+  return chunkData(fresh)
+}
+
+/// Returns `n` zeroed bytes.
+pub fn allocZero(a: &mut Arena, n: usize) -> [*]mut u8 {
+  let p = alloc(&mut a, n)
+  unsafe h_zero(p, n)
+  return p
+}
+
+/// Copies `n` bytes into the arena.
+pub fn dupBytes(a: &mut Arena, p: [*]const u8, n: usize) -> Bytes {
+  if n == 0 { return Bytes { p: emptyBytes(), n: 0 } }
+  let d = alloc(&mut a, n)
+  unsafe h_copy(d, p, n)
+  return Bytes { p: d, n: n }
+}
+
+/// Returns every chunk to the pool.
+pub fn clearArena(a: &mut Arena) -> () {
+  let mut ph = pool()
+  let p = mr(&mut ph)
+  while !Pointer.isNull(a.head) {
+    let head = nn(a.head)
+    let mut ch = head
+    let c = mr(&mut ch)
+    a.head = c.next
+    let mut k: usize = 0
+    let mut size = CHUNK
+    while size < c.size {
+      size = size * 2
+      k = k + 1
+    }
+    if k < CLASSES && p.pooled + c.size <= POOL_LIMIT {
+      c.next = p.lists[k]
+      p.lists[k] = head
+      p.pooled = p.pooled + c.size
+    } else {
+      unsafe h_free(bytesOf<Chunk>(head))
+    }
+  }
+}
+
+/// One storage slot. Its address never changes, so the journal can point at its fields.
+pub struct Slot {
+  pub k: U256,
+  pub v: U256,
+  pub original: U256,
+  pub transient: U256,
+  pub warm: u64,
+}
+
+/// A Tier 1 dispatch schedule for one piece of code. Immutable once built.
+pub struct Schedule {
+  /// 8-byte items: handler in bits 0..15, operand `a` in bits 16..31, operand `b` in bits 32..63.
+  pub items: [*]mut u64,
+  pub count: usize,
+  /// Per code offset: the item index of the block that starts at a JUMPDEST, or `UNSEEN`.
+  pub map: [*]mut u32,
+}
+
+pub struct Account {
+  pub addr: U256,
+  pub balance: U256,
+  pub nonce: u64,
+  pub flags: u64,
+  pub code: [*]const u8,
+  pub codeLen: usize,
+  pub table: [*]mut ?*mut Slot,
+  pub cap: usize,
+  pub count: usize,
+  /// Calls and taken jumps so far; code earns a schedule once this passes its threshold.
+  pub heat: u64,
+  pub schedule: ?*mut Schedule,
+  /// The address of the code the cached hash belongs to.
+  pub hashedCode: usize,
+  pub codeHash: U256,
+  pub next: ?*mut Account,
+}
+
+/// One journal entry. `n` words at `p` are restored from `v`; `n == CODE_UNDO` restores an
+/// account's code and schedule instead.
+pub struct Undo {
+  pub p: [*]mut u64,
+  pub n: u64,
+  pub v: U256,
+  pub acct: ?*mut Account,
+  pub code: [*]const u8,
+  pub codeLen: usize,
+  pub sched: ?*mut Schedule,
+}
+
+const CODE_UNDO: u64 = 99
+
+pub struct World {
+  pub arena: Arena,
+  pub accounts: [?*mut Account; 1024],
+  pub journal: [*]mut Undo,
+  pub undo: usize,
+  pub journalCap: usize,
+  pub fork: u32,
+  pub tier: u32,
+  pub origin: U256,
+  pub price: U256,
+  pub coinbase: U256,
+  pub time: U256,
+  pub number: U256,
+  pub random: U256,
+  pub limit: U256,
+  pub chain: U256,
+  pub base: U256,
+  pub blobbase: U256,
+  pub hashes: [*]mut U256,
+  pub nhashes: usize,
+  /// EEST defines ancestor hashes as the Keccak of the decimal block number.
+  pub fixtureHashes: bool,
+  pub refund: i64,
+  pub logs: [*]mut u8,
+  pub logsLen: usize,
+  pub logsCap: usize,
+}
+
+/// Creates an empty world for `fork`.
+pub fn newWorld(fork: u32, tier: u32) -> *mut World {
+  let made = base.make<World>()
+  let mut wh = made
+  let w = mr(&mut wh)
+  w.arena.head = Pointer.null<Chunk>()
+  w.journal = manyOf<Undo>(emptyBytes())
+  w.hashes = manyOf<U256>(emptyBytes())
+  w.logs = emptyBytes()
+  w.fork = fork
+  w.tier = tier
+  return made
+}
+
+/// Releases a world and everything its arena holds.
+pub fn freeWorld(wh0: *mut World) -> () {
+  let mut wh = wh0
+  let w = mr(&mut wh)
+  clearArena(&mut w.arena)
+  unsafe h_free(bytesOf<World>(wh0))
+}
+
+@inlineAlways
+fn hashKey(k: U256) -> u64 {
+  let h0 = k.a ^ k.b ^ k.c ^ k.d
+  let h1 = wmul(h0 ^ shr(h0, 32), 0xd6e8feb86659fd93)
+  return h1 ^ shr(h1, 32)
+}
+
+/// Finds or creates the account at `addr`. A created record does not exist until marked.
+pub fn account(w: &mut World, addr0: U256) -> *mut Account {
+  let addr = u256.addr(addr0)
+  let bucket = u64.toUsize(hashKey(addr) & 1023)
+  let mut cur = w.accounts[bucket]
+  while !Pointer.isNull(cur) {
+    let mut ah = nn(cur)
+    let a = mr(&mut ah)
+    if u256.eq(a.addr, addr) { return nn(cur) }
+    cur = a.next
+  }
+  let fresh = oneOf<Account>(allocZero(&mut w.arena, sizeOf<Account>()))
+  let mut fh = fresh
+  let f = mr(&mut fh)
+  f.addr = addr
+  f.code = emptyBytes()
+  f.table = manyOf<?*mut Slot>(emptyBytes())
+  f.schedule = Pointer.null<Schedule>()
+  f.next = w.accounts[bucket]
+  w.accounts[bucket] = fresh
+  return fresh
+}
+
+@inlineAlways
+fn tableGet(t: [*]mut ?*mut Slot, i: usize) -> ?*mut Slot {
+  unsafe { return Pointer.read(Pointer.atMut(t, i)) }
+}
+
+@inlineAlways
+fn tableSet(t: [*]mut ?*mut Slot, i: usize, s: ?*mut Slot) -> () {
+  unsafe { Pointer.write(Pointer.atMut(t, i), s) }
+}
+
+/// The slot table entry `i` of an account, for iteration.
+@inlineAlways
+pub fn slotAt(a: &Account, i: usize) -> ?*mut Slot {
+  return tableGet(a.table, i)
+}
+
+/// Finds or creates slot `k` of account `a`. The table is flat and linearly probed; it holds
+/// pointers so a slot's address survives growth.
+pub fn slot(w: &mut World, a: &mut Account, k: U256) -> *mut Slot {
+  let h = u64.toUsize(hashKey(k))
+  if a.cap != 0 {
+    let mask = a.cap - 1
+    let mut i = h & mask
+    while true {
+      let cur = tableGet(a.table, i)
+      if Pointer.isNull(cur) { break }
+      let mut sh = nn(cur)
+      if u256.eq(mr(&mut sh).k, k) { return nn(cur) }
+      i = (i + 1) & mask
+    }
+  }
+  if a.count * 4 >= a.cap * 3 {
+    let old = a.table
+    let n = a.cap
+    let cap: usize = if n == 0 { 8 } else { 2 * n }
+    let table = manyOf<?*mut Slot>(allocZero(&mut w.arena, cap * 8))
+    let mut j: usize = 0
+    while j < n {
+      let cur = tableGet(old, j)
+      if !Pointer.isNull(cur) {
+        let mut sh = nn(cur)
+        let mut at = u64.toUsize(hashKey(mr(&mut sh).k)) & (cap - 1)
+        while !Pointer.isNull(tableGet(table, at)) { at = (at + 1) & (cap - 1) }
+        tableSet(table, at, cur)
+      }
+      j = j + 1
+    }
+    a.table = table
+    a.cap = cap
+  }
+  let fresh = oneOf<Slot>(allocZero(&mut w.arena, sizeOf<Slot>()))
+  let mut fh = fresh
+  let made = mr(&mut fh)
+  made.k = k
+  let mask = a.cap - 1
+  let mut i = h & mask
+  while !Pointer.isNull(tableGet(a.table, i)) { i = (i + 1) & mask }
+  tableSet(a.table, i, fresh)
+  a.count = a.count + 1
+  return fresh
+}
+
+@inlineNever
+fn journalGrow(w: &mut World) -> () {
+  let cap: usize = if w.undo == 0 { 256 } else { 2 * w.undo }
+  let next = alloc(&mut w.arena, cap * sizeOf<Undo>())
+  if w.undo != 0 {
+    unsafe { h_copy(next, Intrinsic.pointerReinterpret<[*]mut Undo, [*]mut u8>(w.journal), w.undo * sizeOf<Undo>()) }
+  }
+  w.journal = manyOf<Undo>(next)
+  w.journalCap = cap
+}
+
+@inlineAlways
+fn nextUndo(w: &mut World) -> *mut Undo {
+  if w.undo == w.journalCap { journalGrow(&mut w) }
+  let at = w.undo
+  w.undo = at + 1
+  unsafe { return Pointer.atMut(w.journal, at) }
+}
+
+/// Journals one 64-bit field before it changes.
+@inlineAlways
+pub fn saveWord(w: &mut World, field: &mut u64) -> () {
+  let mut uh = nextUndo(&mut w)
+  let u = mr(&mut uh)
+  u.v.a = field.*
+  u.n = 1
+  unsafe { u.p = Pointer.assumeManyMut(Pointer.fromMutRef(move field)) }
+}
+
+/// Journals one 256-bit field before it changes.
+@inlineAlways
+pub fn saveU256(w: &mut World, field: &mut U256) -> () {
+  let mut uh = nextUndo(&mut w)
+  let u = mr(&mut uh)
+  u.v = field.*
+  u.n = 4
+  unsafe {
+    u.p = Pointer.assumeManyMut(Intrinsic.pointerReinterpret<*mut U256, *mut u64>(Pointer.fromMutRef(move field)))
+  }
+}
+
+/// Journals an account's code and schedule before they change.
+pub fn saveCode(w: &mut World, ah0: *mut Account) -> () {
+  let mut ah = ah0
+  let a = mr(&mut ah)
+  let mut uh = nextUndo(&mut w)
+  let u = mr(&mut uh)
+  u.n = CODE_UNDO
+  u.acct = ah0
+  u.code = a.code
+  u.codeLen = a.codeLen
+  u.sched = a.schedule
+}
+
+/// Undoes every journal entry above `mark`.
+pub fn revert(w: &mut World, mark: usize) -> () {
+  while w.undo > mark {
+    w.undo = w.undo - 1
+    let mut uh = unsafe Pointer.atMut(w.journal, w.undo)
+    let u = mr(&mut uh)
+    if u.n == 1 {
+      ww(u.p, 0, u.v.a)
+    } else if u.n == 4 {
+      ww(u.p, 0, u.v.a)
+      ww(u.p, 1, u.v.b)
+      ww(u.p, 2, u.v.c)
+      ww(u.p, 3, u.v.d)
+    } else {
+      let mut ah = nn(u.acct)
+      let a = mr(&mut ah)
+      a.code = u.code
+      a.codeLen = u.codeLen
+      a.schedule = u.sched
+    }
+  }
+}
+
+/// The Keccak-256 hash of an account's code, cached per code pointer.
+pub fn codeHash(a: &mut Account) -> U256 {
+  if a.codeLen == 0 { return emptyHash() }
+  let at = Pointer.addressMany<u8>(a.code)
+  if a.hashedCode != at {
+    a.codeHash = keccak(a.code, a.codeLen)
+    a.hashedCode = at
+  }
+  return a.codeHash
+}
+
+/// Marks an account warm. Returns whether it already was.
+@inlineAlways
+pub fn warmAccount(w: &mut World, a: &mut Account) -> bool {
+  if (a.flags & WARM) != 0 { return true }
+  saveWord(&mut w, &mut a.flags)
+  a.flags = a.flags | WARM
+  return false
+}
+
+/// Marks a slot warm. Returns whether it already was.
+@inlineAlways
+pub fn warmSlot(w: &mut World, s: &mut Slot) -> bool {
+  if s.warm != 0 { return true }
+  saveWord(&mut w, &mut s.warm)
+  s.warm = 1
+  return false
+}
+
+/// No nonce, no balance and no code.
+@inlineAlways
+pub fn isEmpty(a: &Account) -> bool {
+  return a.nonce == 0 && u256.isZero(a.balance) && a.codeLen == 0
+}
+
+/// Does the account hold an EIP-7702 delegation designator?
+@inlineAlways
+pub fn isDelegated(w: &World, a: &Account) -> bool {
+  return w.fork >= PRAGUE && a.codeLen == 23 && base.rb(a.code, 0) == 0xef && base.rb(a.code, 1) == 0x01 && base.rb(a.code, 2) == 0
+}
+
+/// The address a delegation designator points at.
+pub fn delegate(a: &Account) -> U256 {
+  // Bytes 3..23 are the 20-byte address: 4 high bytes, then two 8-byte words.
+  return U256 { a: base.loadBe(a.code, 15), b: base.loadBe(a.code, 7), c: shr(base.loadBe(a.code, 3), 32), d: 0 }
+}
+
+/// Marks an account touched and existing.
+pub fn touch(w: &mut World, a: &mut Account) -> () {
+  if (a.flags & (TOUCHED | EXISTS)) != (TOUCHED | EXISTS) {
+    saveWord(&mut w, &mut a.flags)
+    a.flags = a.flags | TOUCHED | EXISTS
+  }
+}

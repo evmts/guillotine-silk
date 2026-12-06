@@ -43,7 +43,7 @@ mkdir -p /opt/silk /opt/evm-deps /tmp/bins /tmp/workloads /tmp/eest
 PIDS=()
 curl -fsS "$SILK_URL" | zstd -dcq | tar -xf - -C / &
 PIDS+=($!)
-curl -fsS "$DEPS_URL" | zstd -dcq | tar -xf - -C / &
+curl -fsS "$DEPS_URL" | zstd -dcq | tar -xf - -C /opt &
 PIDS+=($!)
 if [[ "$NEED_EEST" == "1" ]]; then
   curl -fsS "$EEST_URL" | zstd -dcq | tar -xf - -C /tmp/eest &

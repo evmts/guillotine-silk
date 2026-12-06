@@ -1,0 +1,115 @@
+//! Typed access to yyjson values held by the host.
+
+import silk.mem.pointer { Pointer }
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+import base { J, JIter, Bytes, rb, wb, ptrOf, h_get, h_len, h_at, h_kind, h_str, h_uint, h_iter, h_next, shl, noBytes }
+import base
+import u256 { U256 }
+import u256
+import state { Arena, alloc }
+
+pub const STRING: i32 = 1
+pub const UINT: i32 = 2
+pub const ARRAY: i32 = 3
+pub const OBJECT: i32 = 4
+
+/// The member `key` of an object, or null.
+pub fn get(v: ?*mut J, key: &[u8]) -> ?*mut J {
+  return unsafe h_get(v, ptrOf(key), key.length)
+}
+
+/// Is the value present (and not JSON null)?
+pub fn has(v: ?*mut J) -> bool {
+  let k = unsafe h_kind(v)
+  return k != 0 && k != 5
+}
+
+/// The kind of a value: `STRING`, `UINT`, `ARRAY`, `OBJECT`, or 0.
+pub fn kind(v: ?*mut J) -> i32 { return unsafe h_kind(v) }
+
+/// The number of elements of an array or members of an object.
+pub fn count(v: ?*mut J) -> usize { return unsafe h_len(v) }
+
+/// Element `i` of an array, or null.
+pub fn at(v: ?*mut J, i: usize) -> ?*mut J { return unsafe h_at(v, i) }
+
+/// The bytes of a string value; empty for anything else.
+pub fn str(v: ?*mut J) -> Bytes {
+  let mut n: usize = 0
+  let p = unsafe h_str(v, Pointer.fromMutRef(&mut n))
+  return Bytes { p: p, n: n }
+}
+
+fn digit(c: u8) -> u64 {
+  if c >= 48 && c <= 57 { return u8.toU64(c) - 48 }
+  if c >= 97 && c <= 102 { return u8.toU64(c) - 87 }
+  if c >= 65 && c <= 70 { return u8.toU64(c) - 55 }
+  base.fatal(b"bad hex digit")
+  return 0
+}
+
+fn skipPrefix(s: Bytes) -> usize {
+  if s.n >= 2 && rb(s.p, 0) == 48 && (rb(s.p, 1) == 120 || rb(s.p, 1) == 88) { return 2 }
+  return 0
+}
+
+/// Parses hexadecimal text, with or without `0x`, as a word. Digits past 256 bits are dropped.
+pub fn hexWord(s: Bytes) -> U256 {
+  let start = skipPrefix(s)
+  let mut r = u256.zero()
+  let mut i = s.n
+  let mut bit: u64 = 0
+  while i > start && bit < 256 {
+    i = i - 1
+    let v = shl(digit(rb(s.p, i)), bit % 64)
+    match bit / 64 {
+      0 => { r.a = r.a | v }
+      1 => { r.b = r.b | v }
+      2 => { r.c = r.c | v }
+      _ => { r.d = r.d | v }
+    }
+    bit = bit + 4
+  }
+  return r
+}
+
+/// A number: a JSON unsigned integer or a hexadecimal string. Absent values are zero.
+pub fn num(v: ?*mut J) -> U256 {
+  let k = unsafe h_kind(v)
+  if k == UINT { return u256.from64(unsafe h_uint(v)) }
+  if k == STRING { return hexWord(str(v)) }
+  return u256.zero()
+}
+
+/// Decodes a hexadecimal string value into arena bytes.
+pub fn hexBytes(a: &mut Arena, v: ?*mut J) -> Bytes {
+  let s = str(v)
+  let start = skipPrefix(s)
+  let digits = s.n - start
+  if digits == 0 { return noBytes() }
+  let n = (digits + 1) / 2
+  let p = alloc(&mut a, n)
+  let mut i = start
+  let mut o: usize = 0
+  if digits % 2 == 1 {
+    wb(p, 0, u64.toU8(digit(rb(s.p, i))))
+    i = i + 1
+    o = 1
+  }
+  while i < s.n {
+    wb(p, o, u64.toU8(digit(rb(s.p, i)) * 16 + digit(rb(s.p, i + 1))))
+    i = i + 2
+    o = o + 1
+  }
+  return Bytes { p: p, n: n }
+}
+
+/// Starts iterating an array or an object.
+pub fn iter(v: ?*mut J) -> *mut JIter { return unsafe h_iter(v) }
+
+/// The next value, or null at the end. For an object, `key` receives the member's key.
+pub fn next(it: *mut JIter, key: &mut ?*mut J) -> ?*mut J {
+  return unsafe h_next(it, Pointer.fromMutRef(move key))
+}

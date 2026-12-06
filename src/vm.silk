@@ -1,0 +1,1436 @@
+//! The two-tier interpreter.
+//!
+//! Tier 0 decodes one opcode at a time straight from the bytecode. It checks the stack and
+//! charges static gas from a per-fork table, and it proves a jump target locally with a 32-byte
+//! backstep instead of scanning the contract up front. Tier 1 runs a schedule built by
+//! `analysis.compile`: block headers batch the stack and gas checks, static jumps go straight to
+//! their target item, and fused items run common opcode sequences as one step.
+//!
+//! Both tiers share one dispatch loop and one handler per operation. The loop keeps the program
+//! counter, stack depth and gas in locals; operations that touch the world run out of line in
+//! `slowOp` with those values written back to the frame.
+
+import silk.core.ownership { Copy }
+import silk.mem.pointer { Pointer }
+import silk.num.u64
+import silk.num.u32
+import silk.num.u16
+import silk.num.u8
+import silk.num.i64
+import silk.num.i32
+import silk.num.usize
+import base { mr, nn, rb, wb, rw, r32, up, dn, off, offm, manyOf, emptyBytes, noBytes, Bytes, h_alloc_raw, h_free, h_copy, h_move, h_zero, h_map, h_ecrecover, h_precompile, shr, shl, b2u, pad }
+import base
+import u256 { U256 }
+import u256
+import keccak { keccak }
+import state { World, Account, Schedule, account, slot, saveWord, saveU256, saveCode, revert, warmAccount, warmSlot, isEmpty, isDelegated, delegate, touch, codeHash, dupBytes, alloc }
+import state
+import analysis { opTable, info, immediate, compile, UNSEEN, MAX_SCHEDULED }
+
+/// One call frame.
+pub struct Frame {
+  /// The account whose storage and balance the code acts on.
+  pub me: *mut Account,
+  /// The account whose code runs, when the caller already resolved it. Null for init code.
+  pub owner: ?*mut Account,
+  pub caller: U256,
+  pub value: U256,
+  pub code: [*]const u8,
+  pub codeLen: usize,
+  pub input: [*]const u8,
+  pub inputLen: usize,
+  pub gas: i64,
+  pub depth: usize,
+  pub readonly: bool,
+  /// The first word of this frame's slice of the shared EVM stack.
+  pub stack: [*]mut U256,
+  pub sp: usize,
+  pub mem: [*]mut u8,
+  pub memSize: usize,
+  /// The output of the most recent call.
+  pub ret: [*]const u8,
+  pub retLen: usize,
+  /// Set by a halting operation: 1 success, -1 revert.
+  pub status: i32,
+  pub out: Bytes,
+}
+
+/// The outcome of a frame: 1 success, 0 failure (all gas consumed), -1 revert.
+pub struct Result {
+  pub status: i32,
+  pub gas: i64,
+  pub out: Bytes,
+}
+impl Copy for Result {}
+
+/// One reusable EVM memory buffer.
+struct MemBuf {
+  p: [*]mut u8,
+  cap: usize,
+}
+
+/// Process-wide scratch storage: one EVM stack region shared by every nested frame, and one
+/// memory buffer per call depth, reused across sibling calls and transactions.
+struct Scratch {
+  ready: u64,
+  stack: [*]mut U256,
+  mems: [*]mut MemBuf,
+}
+
+fn scratch() -> *mut Scratch { return Intrinsic.processSlot<Scratch>() }
+
+const STACK_WORDS: usize = 1050688
+
+/// Maps the shared stack region and the memory buffer table. Call once per process.
+pub fn initScratch() -> () {
+  let mut sh = scratch()
+  let s = mr(&mut sh)
+  if s.ready != 0 { return () }
+  s.stack = manyOf<U256>(unsafe h_map(STACK_WORDS * 32))
+  s.mems = manyOf<MemBuf>(unsafe base.h_alloc(1026 * 16))
+  let mut i: usize = 0
+  while i < 1026 {
+    let mut mh = unsafe Pointer.atMut(s.mems, i)
+    let m = mr(&mut mh)
+    m.p = emptyBytes()
+    m.cap = 0
+    i = i + 1
+  }
+  s.ready = 1
+}
+
+/// The base of the shared EVM stack.
+pub fn stackBase() -> [*]mut U256 {
+  let mut sh = scratch()
+  return mr(&mut sh).stack
+}
+
+@inlineAlways
+fn memBuf(depth: usize) -> *mut MemBuf {
+  let mut sh = scratch()
+  unsafe { return Pointer.atMut(mr(&mut sh).mems, depth) }
+}
+
+/// A frame that calls `target` with everything else zeroed.
+pub fn newFrame(me: *mut Account) -> Frame {
+  return Frame {
+    me: me,
+    owner: Pointer.null<Account>(),
+    caller: u256.zero(),
+    value: u256.zero(),
+    code: emptyBytes(),
+    codeLen: 0,
+    input: emptyBytes(),
+    inputLen: 0,
+    gas: 0,
+    depth: 0,
+    readonly: false,
+    stack: stackBase(),
+    sp: 0,
+    mem: emptyBytes(),
+    memSize: 0,
+    ret: emptyBytes(),
+    retLen: 0,
+    status: 0,
+    out: noBytes(),
+  }
+}
+
+@inlineAlways
+fn failed() -> Result { return Result { status: 0, gas: 0, out: noBytes() } }
+
+@inlineAlways
+fn sg(st: [*]mut U256, i: usize) -> U256 {
+  unsafe { return Pointer.read(Pointer.atMut(st, i)) }
+}
+
+@inlineAlways
+fn ss(st: [*]mut U256, i: usize, v: U256) -> () {
+  unsafe { Pointer.write(Pointer.atMut(st, i), v) }
+}
+
+/// The stack slice that starts at word `i`.
+@inlineAlways
+fn stackAt(st: [*]mut U256, i: usize) -> [*]mut U256 {
+  unsafe { return Pointer.assumeManyMut(Pointer.atMut(st, i)) }
+}
+
+@inlineAlways
+fn gsub(g: i64, c: i64) -> i64 { return i64.wrappingSubtract(g, c) }
+
+@inlineAlways
+fn fits32(x: U256) -> bool { return (x.b | x.c | x.d) == 0 && x.a <= 0xffffffff }
+
+@inlineAlways
+fn words(n: usize) -> i64 { return usize.toI64((n + 31) / 32) }
+
+/// Grows a frame's memory to cover `end` bytes and charges for the new words. Returns the gas
+/// left, or -1 when the frame cannot pay.
+@inlineNever
+fn memGrow(f: &mut Frame, gas: i64, end: usize) -> i64 {
+  let nw = (end + 31) / 32
+  let old = f.memSize / 32
+  let cost = usize.toI64(3 * (nw - old) + nw * nw / 512 - old * old / 512)
+  if cost > gas { return -1 }
+  let bytes = nw * 32
+  let mut mh = memBuf(f.depth)
+  let m = mr(&mut mh)
+  if bytes > m.cap {
+    let cap: usize = if bytes < 2048 { 4096 } else { 2 * bytes }
+    let p = unsafe h_alloc_raw(cap)
+    if f.memSize != 0 { unsafe h_copy(p, m.p, f.memSize) }
+    if m.cap != 0 { unsafe h_free(m.p) }
+    m.p = p
+    m.cap = cap
+  }
+  unsafe h_zero(offm(m.p, f.memSize), bytes - f.memSize)
+  f.mem = m.p
+  f.memSize = bytes
+  return gas - cost
+}
+
+/// Makes memory `[o, o + n)` addressable. Returns the gas left, or -1 on failure.
+@inlineAlways
+fn memTouch(f: &mut Frame, gas: i64, o: U256, n: U256) -> i64 {
+  if u256.isZero(n) { return gas }
+  if !fits32(o) || !fits32(n) { return -1 }
+  let end = u64.toUsize(o.a + n.a)
+  if end <= f.memSize { return gas }
+  return memGrow(&mut f, gas, end)
+}
+
+/// Makes the 32-byte word at offset `o` addressable. Returns the gas left, or -1 on failure.
+@inlineAlways
+fn memWord(f: &mut Frame, gas: i64, o: U256) -> i64 {
+  if !fits32(o) { return -1 }
+  let end = u64.toUsize(o.a) + 32
+  if end <= f.memSize { return gas }
+  return memGrow(&mut f, gas, end)
+}
+
+/// Copies `n` bytes from `src[at..]` to `dst`, zero-filling past the end of the source.
+fn copyPadded(dst: [*]mut u8, src: [*]const u8, srcLen: usize, at: U256, n: usize) -> () {
+  let mut z: usize = 0
+  if u256.fits64(at) && at.a < usize.toU64(srcLen) {
+    let from = u64.toUsize(at.a)
+    z = if n < srcLen - from { n } else { srcLen - from }
+    unsafe h_copy(dst, off(src, from), z)
+  }
+  if n > z { unsafe h_zero(offm(dst, z), n - z) }
+}
+
+/// Distance back from `at` to the nearest byte that could be a PUSH whose data covers `at`, or 0
+/// when no such byte exists.
+fn backstep(c: [*]const u8, at: usize) -> usize {
+  let limit: usize = if at < 32 { at } else { 32 }
+  let mut d: usize = 1
+  while d <= limit {
+    let b = u8.toUsize(rb(c, at - d))
+    if b >= 0x5f + d && b <= 0x7f { return d }
+    d = d + 1
+  }
+  return 0
+}
+
+/// Decides whether `code[t]`, a 0x5b byte, starts an instruction. A byte starts one when none of
+/// the 32 bytes before it is a PUSH long enough to cover it. Step back to the nearest covering
+/// candidate until that holds, then decode forward. This avoids scanning the contract from
+/// offset zero.
+@inlineNever
+fn isJumpdest(c: [*]const u8, t: usize) -> bool {
+  let mut at = t
+  let mut steps: usize = 0
+  while at != 0 {
+    let back = backstep(c, at)
+    if back == 0 { break }
+    at = if steps < 64 { at - back } else { 0 }
+    steps = steps + 1
+  }
+  while at < t {
+    let op = u8.toUsize(rb(c, at))
+    let width: usize = if op >= 0x60 && op <= 0x7f { op - 0x5e } else { 1 }
+    at = at + width
+  }
+  return at == t
+}
+
+/// The precompile at `addr` on `fork`, or 0.
+pub fn preId(fork: u32, addr: U256) -> u32 {
+  if !u256.fits64(addr) { return 0 }
+  if addr.a == 256 && fork >= state.OSAKA { return 256 }
+  let last: u64 = if fork >= state.PRAGUE { 17 } else if fork >= state.CANCUN { 10 } else if fork >= state.ISTANBUL { 9 } else if fork >= state.BYZANTIUM { 8 } else { 4 }
+  if addr.a <= last { return u64.toU32(addr.a) }
+  return 0
+}
+
+/// Runs precompile `id`. ECRECOVER and IDENTITY are Silk; the rest call the C crypto libraries.
+fn precompile(w: &mut World, id: u32, input: [*]const u8, n: usize, gas0: i64) -> Result {
+  let mut gas = gas0
+  if id == 1 {
+    if gas < 3000 { return failed() }
+    gas = gas - 3000
+    let buf = pad()
+    unsafe h_zero(buf, 192)
+    unsafe h_copy(buf, input, if n < 128 { n } else { 128 })
+    let v = u256.load32(off(buf, 32))
+    if !u256.fits64(v) || (v.a != 27 && v.a != 28) { return Result { status: 1, gas: gas, out: noBytes() } }
+    let ok = unsafe h_ecrecover(buf, u64.toI32(v.a - 27), off(buf, 64), off(buf, 96), offm(buf, 128))
+    if ok == 0 { return Result { status: 1, gas: gas, out: noBytes() } }
+    let who = u256.addr(keccak(off(buf, 128), 64))
+    if u256.isZero(who) { return Result { status: 1, gas: gas, out: noBytes() } }
+    let o = alloc(&mut w.arena, 32)
+    u256.store32(o, who)
+    return Result { status: 1, gas: gas, out: Bytes { p: o, n: 32 } }
+  }
+  if id == 4 {
+    let fee = 15 + 3 * words(n)
+    if gas < fee { return failed() }
+    return Result { status: 1, gas: gas - fee, out: dupBytes(&mut w.arena, input, n) }
+  }
+  let mut outP: [*]const u8 = emptyBytes()
+  let mut outN: usize = 0
+  let ok = unsafe h_precompile(u32.toI32(w.fork), u32.toI32(id), input, n, Pointer.fromMutRef(&mut gas), Pointer.fromMutRef(&mut outP), Pointer.fromMutRef(&mut outN))
+  if ok != 1 { return failed() }
+  return Result { status: 1, gas: gas, out: dupBytes(&mut w.arena, outP, outN) }
+}
+
+/// Runs a message call or a creation: value transfer, precompile dispatch or code execution, and
+/// a full revert of state, logs and refunds when the frame does not succeed.
+pub fn invoke(w: &mut World, f: &mut Frame, target: U256, op: u64) -> Result {
+  let create = op == 0xf0 || op == 0xf5
+  let mut ah = f.me
+  let a = mr(&mut ah)
+  if f.depth > 1024 { return Result { status: 0, gas: f.gas, out: noBytes() } }
+  let hasValue = !u256.isZero(f.value)
+  let mut fromH = f.me
+  if hasValue && op != 0xf4 {
+    fromH = account(&mut w, f.caller)
+    if u256.lt(mr(&mut fromH).balance, f.value) { return Result { status: 0, gas: f.gas, out: noBytes() } }
+  }
+  let mark = w.undo
+  let refund = w.refund
+  let logMark = w.logsLen
+  if create {
+    if a.nonce != 0 || a.codeLen != 0 { return failed() }
+    let mut i: usize = 0
+    while i < a.cap {
+      let cur = state.slotAt(&a, i)
+      if !Pointer.isNull(cur) {
+        let mut sh = nn(cur)
+        if !u256.isZero(mr(&mut sh).v) { return failed() }
+      }
+      i = i + 1
+    }
+    saveWord(&mut w, &mut a.flags)
+    a.flags = a.flags | state.CREATED
+    saveWord(&mut w, &mut a.nonce)
+    a.nonce = if w.fork >= state.SPURIOUS { 1 } else { 0 }
+  }
+  if op != 0xf4 && op != 0xf2 {
+    if hasValue && !u256.eq(u256.addr(f.caller), a.addr) {
+      let from = mr(&mut fromH)
+      saveU256(&mut w, &mut from.balance)
+      from.balance = u256.sub(from.balance, f.value)
+      saveU256(&mut w, &mut a.balance)
+      a.balance = u256.add(a.balance, f.value)
+    }
+    if create || (a.flags & state.EXISTS) != 0 || hasValue || w.fork < state.SPURIOUS { touch(&mut w, &mut a) }
+  }
+  let mut r = failed()
+  let id: u32 = if create { 0 } else { preId(w.fork, target) }
+  if id != 0 {
+    r = precompile(&mut w, id, f.input, f.inputLen, f.gas)
+  } else {
+    if create {
+      f.owner = Pointer.null<Account>()
+    } else {
+      let mut th: *mut Account = if Pointer.isNull(f.owner) { account(&mut w, target) } else { nn(f.owner) }
+      let mut probe = th
+      let first = mr(&mut probe)
+      if isDelegated(&w, &first) { th = account(&mut w, delegate(&first)) }
+      let t = mr(&mut th)
+      f.code = t.code
+      f.codeLen = t.codeLen
+      f.owner = th
+    }
+    r = execute(&mut w, &mut f)
+  }
+  if create && r.status == 1 {
+    let n = r.out.n
+    if (w.fork >= state.SPURIOUS && n > 24576) || (w.fork >= state.LONDON && n != 0 && rb(r.out.p, 0) == 0xef) {
+      r = failed()
+    } else if usize.toI64(n) > r.gas / 200 {
+      if w.fork >= state.HOMESTEAD { r = failed() }
+    } else {
+      r.gas = r.gas - 200 * usize.toI64(n)
+      saveCode(&mut w, f.me)
+      a.code = r.out.p
+      a.codeLen = n
+      a.schedule = Pointer.null<Schedule>()
+      a.heat = 0
+    }
+  }
+  if r.status != 1 {
+    revert(&mut w, mark)
+    w.logsLen = logMark
+    w.refund = refund
+  }
+  return r
+}
+
+/// Gives the frame's code a schedule: the owner's when it has one, otherwise a fresh compile.
+@inlineNever
+fn adopt(w: &mut World, f: &mut Frame) -> *mut Schedule {
+  if !Pointer.isNull(f.owner) {
+    let mut oh = nn(f.owner)
+    let o = mr(&mut oh)
+    if Pointer.isNull(o.schedule) { o.schedule = compile(&mut w.arena, f.code, f.codeLen, w.fork) }
+    return nn(o.schedule)
+  }
+  return compile(&mut w.arena, f.code, f.codeLen, w.fork)
+}
+
+/// Adds `k` to the heat of the frame's code and returns the new value.
+@inlineAlways
+fn warmUp(f: &mut Frame, local: u64, k: u64) -> u64 {
+  if !Pointer.isNull(f.owner) {
+    let mut oh = nn(f.owner)
+    let o = mr(&mut oh)
+    o.heat = o.heat + k
+    return o.heat
+  }
+  return local + k
+}
+
+const CONTINUE: u32 = 0
+const HALT: u32 = 1
+const FAIL: u32 = 2
+
+/// Runs one frame to completion.
+pub fn execute(w: &mut World, f: &mut Frame) -> Result {
+  let n = f.codeLen
+  if n == 0 { return Result { status: 1, gas: f.gas, out: noBytes() } }
+  let code = f.code
+  let fork = w.fork
+  let tab = opTable(fork)
+  let st = f.stack
+  let mut mh = memBuf(f.depth)
+  f.mem = mr(&mut mh).p
+  f.memSize = 0
+  f.ret = emptyBytes()
+  f.retLen = 0
+  f.sp = 0
+  let mut gas = f.gas
+  let mut sp: usize = 0
+  let mut pc: usize = 0
+  let mut ip: usize = 0
+  let mut tier1 = false
+  let mut items: [*]const u64 = manyOf<u64>(emptyBytes())
+  let mut map: [*]const u32 = manyOf<u32>(emptyBytes())
+  let mut localHeat: u64 = 0
+  let mut proven: [usize; 16] = [0; 16]
+  let canSchedule = n <= MAX_SCHEDULED && w.tier != state.TIER_FORCE0
+  let threshold: u64 = if w.tier == state.TIER_FORCE1 { 0 } else { usize.toU64(n / 512) }
+  if canSchedule {
+    let mut hasSchedule = false
+    let mut heat: u64 = 0
+    if !Pointer.isNull(f.owner) {
+      let mut oh = nn(f.owner)
+      let o = mr(&mut oh)
+      hasSchedule = !Pointer.isNull(o.schedule)
+      heat = o.heat
+    }
+    if hasSchedule || heat >= threshold {
+      let mut sh = adopt(&mut w, &mut f)
+      let s = mr(&mut sh)
+      items = s.items
+      map = s.map
+      tier1 = true
+      ip = 1
+    } else {
+      localHeat = warmUp(&mut f, localHeat, 2)
+    }
+  }
+  while true {
+    let mut h: u64 = 0
+    let mut a: u64 = 0
+    let mut b: u64 = 0
+    if tier1 {
+      let it = rw(items, ip)
+      ip = up(ip, 1)
+      h = it & 0xffff
+      a = shr(it, 16) & 0xffff
+      b = shr(it, 32)
+    } else {
+      if pc >= n { return Result { status: 1, gas: gas, out: noBytes() } }
+      h = u8.toU64(rb(code, pc))
+      let o = info(tab, u64.toUsize(h))
+      if u64.wrappingSubtract(usize.toU64(sp), u16.toU64(o.need)) > u16.toU64(o.span) { return failed() }
+      gas = gsub(gas, u16.toI64(o.cost))
+      if gas < 0 { return failed() }
+      b = usize.toU64(pc)
+      pc = up(pc, 1)
+    }
+    match h {
+      // STOP
+      0x00 => { return Result { status: 1, gas: gas, out: noBytes() } }
+      // ADD
+      0x01 => {
+        sp = dn(sp, 1)
+        ss(st, dn(sp, 1), u256.add(sg(st, sp), sg(st, dn(sp, 1))))
+      }
+      // MUL
+      0x02 => {
+        sp = dn(sp, 1)
+        ss(st, dn(sp, 1), u256.mul(sg(st, sp), sg(st, dn(sp, 1))))
+      }
+      // SUB
+      0x03 => {
+        sp = dn(sp, 1)
+        ss(st, dn(sp, 1), u256.sub(sg(st, sp), sg(st, dn(sp, 1))))
+      }
+      // DIV
+      0x04 => {
+        sp = dn(sp, 1)
+        ss(st, dn(sp, 1), u256.divide(sg(st, sp), sg(st, dn(sp, 1)), false))
+      }
+      // SDIV
+      0x05 => {
+        sp = dn(sp, 1)
+        ss(st, dn(sp, 1), u256.sdivide(sg(st, sp), sg(st, dn(sp, 1)), false))
+      }
+      // MOD
+      0x06 => {
+        sp = dn(sp, 1)
+        ss(st, dn(sp, 1), u256.divide(sg(st, sp), sg(st, dn(sp, 1)), true))
+      }
+      // SMOD
+      0x07 => {
+        sp = dn(sp, 1)
+        ss(st, dn(sp, 1), u256.sdivide(sg(st, sp), sg(st, dn(sp, 1)), true))
+      }
+      // ADDMOD
+      0x08 => {
+        sp = dn(sp, 2)
+        ss(st, dn(sp, 1), u256.addmod(sg(st, up(sp, 1)), sg(st, sp), sg(st, dn(sp, 1))))
+      }
+      // MULMOD
+      0x09 => {
+        sp = dn(sp, 2)
+        ss(st, dn(sp, 1), u256.mulmod(sg(st, up(sp, 1)), sg(st, sp), sg(st, dn(sp, 1))))
+      }
+      // EXP
+      0x0a => {
+        sp = dn(sp, 1)
+        let e = sg(st, dn(sp, 1))
+        let perByte: i64 = if fork >= state.SPURIOUS { 50 } else { 10 }
+        gas = gsub(gas, u64.toI64(u256.byteLen(e)) * perByte)
+        if gas < 0 { return failed() }
+        ss(st, dn(sp, 1), u256.exp(sg(st, sp), e))
+      }
+      // SIGNEXTEND
+      0x0b => {
+        sp = dn(sp, 1)
+        ss(st, dn(sp, 1), u256.opSignExtend(sg(st, sp), sg(st, dn(sp, 1))))
+      }
+      // LT
+      0x10 => {
+        sp = dn(sp, 1)
+        ss(st, dn(sp, 1), u256.from64(b2u(u256.lt(sg(st, sp), sg(st, dn(sp, 1))))))
+      }
+      // GT
+      0x11 => {
+        sp = dn(sp, 1)
+        ss(st, dn(sp, 1), u256.from64(b2u(u256.gt(sg(st, sp), sg(st, dn(sp, 1))))))
+      }
+      // SLT
+      0x12 => {
+        sp = dn(sp, 1)
+        ss(st, dn(sp, 1), u256.from64(b2u(u256.slt(sg(st, sp), sg(st, dn(sp, 1))))))
+      }
+      // SGT
+      0x13 => {
+        sp = dn(sp, 1)
+        ss(st, dn(sp, 1), u256.from64(b2u(u256.slt(sg(st, dn(sp, 1)), sg(st, sp)))))
+      }
+      // EQ
+      0x14 => {
+        sp = dn(sp, 1)
+        ss(st, dn(sp, 1), u256.from64(b2u(u256.eq(sg(st, sp), sg(st, dn(sp, 1))))))
+      }
+      // ISZERO
+      0x15 => { ss(st, dn(sp, 1), u256.from64(b2u(u256.isZero(sg(st, dn(sp, 1)))))) }
+      // AND
+      0x16 => {
+        sp = dn(sp, 1)
+        ss(st, dn(sp, 1), u256.and(sg(st, sp), sg(st, dn(sp, 1))))
+      }
+      // OR
+      0x17 => {
+        sp = dn(sp, 1)
+        ss(st, dn(sp, 1), u256.or(sg(st, sp), sg(st, dn(sp, 1))))
+      }
+      // XOR
+      0x18 => {
+        sp = dn(sp, 1)
+        ss(st, dn(sp, 1), u256.xor(sg(st, sp), sg(st, dn(sp, 1))))
+      }
+      // NOT
+      0x19 => { ss(st, dn(sp, 1), u256.not(sg(st, dn(sp, 1)))) }
+      // BYTE
+      0x1a => {
+        sp = dn(sp, 1)
+        ss(st, dn(sp, 1), u256.opByte(sg(st, sp), sg(st, dn(sp, 1))))
+      }
+      // SHL
+      0x1b => {
+        sp = dn(sp, 1)
+        ss(st, dn(sp, 1), u256.opShl(sg(st, sp), sg(st, dn(sp, 1))))
+      }
+      // SHR
+      0x1c => {
+        sp = dn(sp, 1)
+        ss(st, dn(sp, 1), u256.opShr(sg(st, sp), sg(st, dn(sp, 1))))
+      }
+      // SAR
+      0x1d => {
+        sp = dn(sp, 1)
+        ss(st, dn(sp, 1), u256.opSar(sg(st, sp), sg(st, dn(sp, 1))))
+      }
+      // CLZ
+      0x1e => { ss(st, dn(sp, 1), u256.from64(u256.clz(sg(st, dn(sp, 1))))) }
+      // POP
+      0x50 => { sp = dn(sp, 1) }
+      // MLOAD
+      0x51 => {
+        let o = sg(st, dn(sp, 1))
+        gas = memWord(&mut f, gas, o)
+        if gas < 0 { return failed() }
+        ss(st, dn(sp, 1), u256.load32(off(f.mem, u64.toUsize(o.a))))
+      }
+      // MSTORE
+      0x52 => {
+        let o = sg(st, dn(sp, 1))
+        gas = memWord(&mut f, gas, o)
+        if gas < 0 { return failed() }
+        u256.store32(offm(f.mem, u64.toUsize(o.a)), sg(st, dn(sp, 2)))
+        sp = dn(sp, 2)
+      }
+      // MSTORE8
+      0x53 => {
+        let o = sg(st, dn(sp, 1))
+        gas = memTouch(&mut f, gas, o, u256.from64(1))
+        if gas < 0 { return failed() }
+        wb(f.mem, u64.toUsize(o.a), u64.wrappingToU8(sg(st, dn(sp, 2)).a))
+        sp = dn(sp, 2)
+      }
+      // JUMP, JUMPI
+      0x56 | 0x57 => {
+        let dest = sg(st, dn(sp, 1))
+        let mut take = true
+        if h == 0x57 {
+          take = !u256.isZero(sg(st, dn(sp, 2)))
+          sp = dn(sp, 2)
+        } else {
+          sp = dn(sp, 1)
+        }
+        if take {
+          if !u256.fits64(dest) || dest.a >= usize.toU64(n) { return failed() }
+          let to = u64.toUsize(dest.a)
+          if tier1 {
+            let at = r32(map, to)
+            if at == UNSEEN { return failed() }
+            ip = u32.toUsize(at)
+          } else {
+            if rb(code, to) != 0x5b { return failed() }
+            if proven[to & 15] != to + 1 {
+              if !isJumpdest(code, to) { return failed() }
+              proven[to & 15] = to + 1
+            }
+            pc = to
+            if canSchedule { localHeat = warmUp(&mut f, localHeat, 1) }
+            if canSchedule && localHeat >= threshold {
+              // The code is hot. Compile it and continue this frame in Tier 1 at the target.
+              let mut sh = adopt(&mut w, &mut f)
+              let s = mr(&mut sh)
+              items = s.items
+              map = s.map
+              let at = r32(map, to)
+              if at == UNSEEN { return failed() }
+              tier1 = true
+              ip = u32.toUsize(at)
+            }
+          }
+        }
+      }
+      // PC
+      0x58 => {
+        ss(st, sp, u256.from64(b))
+        sp = up(sp, 1)
+      }
+      // MSIZE
+      0x59 => {
+        ss(st, sp, u256.from64(usize.toU64(f.memSize)))
+        sp = up(sp, 1)
+      }
+      // GAS
+      0x5a => {
+        ss(st, sp, u256.from64(i64.toU64(gas)))
+        sp = up(sp, 1)
+      }
+      // JUMPDEST
+      0x5b => {}
+      // PUSH0
+      0x5f => {
+        ss(st, sp, u256.zero())
+        sp = up(sp, 1)
+      }
+      // PUSH1..PUSH32 (Tier 0 only)
+      0x60..=0x7f => {
+        let len = u64.toUsize(h - 0x5f)
+        ss(st, sp, immediate(code, n, pc, len))
+        sp = up(sp, 1)
+        pc = up(pc, len)
+      }
+      // DUP1..DUP16
+      0x80..=0x8f => {
+        ss(st, sp, sg(st, dn(sp, u64.toUsize(h - 0x7f))))
+        sp = up(sp, 1)
+      }
+      // SWAP1..SWAP16
+      0x90..=0x9f => {
+        let k = dn(dn(sp, 1), u64.toUsize(h - 0x8f))
+        let top = sg(st, dn(sp, 1))
+        ss(st, dn(sp, 1), sg(st, k))
+        ss(st, k, top)
+      }
+      // BEGIN: check the block's stack bounds and charge its static gas.
+      256 => {
+        if usize.toU64(sp) < a || usize.toU64(sp) + shr(b, 20) > 1024 { return failed() }
+        gas = gsub(gas, u64.toI64(b & 0xfffff))
+        if gas < 0 { return failed() }
+      }
+      // PUSH with a 32-bit immediate
+      257 => {
+        ss(st, sp, u256.from64(b))
+        sp = up(sp, 1)
+      }
+      // PUSH with a 64-bit immediate in the next word
+      258 => {
+        ss(st, sp, u256.from64(rw(items, ip)))
+        ip = up(ip, 1)
+        sp = up(sp, 1)
+      }
+      // PUSH with a 256-bit immediate in the next four words
+      259 => {
+        ss(st, sp, U256 { a: rw(items, ip), b: rw(items, up(ip, 1)), c: rw(items, up(ip, 2)), d: rw(items, up(ip, 3)) })
+        ip = up(ip, 4)
+        sp = up(sp, 1)
+      }
+      // POP run
+      260 => { sp = dn(sp, u64.toUsize(a)) }
+      // PUSH+JUMP to a resolved target
+      261 => { ip = u64.toUsize(b) }
+      // PUSH+JUMPI
+      262 => {
+        sp = dn(sp, 1)
+        if !u256.isZero(sg(st, sp)) { ip = u64.toUsize(b) }
+      }
+      // ISZERO+PUSH+JUMPI
+      263 => {
+        sp = dn(sp, 1)
+        if u256.isZero(sg(st, sp)) { ip = u64.toUsize(b) }
+      }
+      // LT+PUSH+JUMPI
+      264 => {
+        sp = dn(sp, 2)
+        if u256.lt(sg(st, up(sp, 1)), sg(st, sp)) { ip = u64.toUsize(b) }
+      }
+      // GT+PUSH+JUMPI
+      265 => {
+        sp = dn(sp, 2)
+        if u256.gt(sg(st, up(sp, 1)), sg(st, sp)) { ip = u64.toUsize(b) }
+      }
+      // EQ+PUSH+JUMPI
+      266 => {
+        sp = dn(sp, 2)
+        if u256.eq(sg(st, up(sp, 1)), sg(st, sp)) { ip = u64.toUsize(b) }
+      }
+      // PUSH20 mask + AND
+      267 => {
+        let x = sg(st, dn(sp, 1))
+        ss(st, dn(sp, 1), U256 { a: x.a, b: x.b, c: x.c & 0xffffffff, d: 0 })
+      }
+      // DUP2+MSTORE
+      268 => {
+        let o = sg(st, dn(sp, 2))
+        gas = memWord(&mut f, gas, o)
+        if gas < 0 { return failed() }
+        u256.store32(offm(f.mem, u64.toUsize(o.a)), sg(st, dn(sp, 1)))
+        sp = dn(sp, 1)
+      }
+      // PUSH+MLOAD
+      269 => {
+        gas = memWord(&mut f, gas, u256.from64(b))
+        if gas < 0 { return failed() }
+        ss(st, sp, u256.load32(off(f.mem, u64.toUsize(b))))
+        sp = up(sp, 1)
+      }
+      // PUSH+MSTORE
+      270 => {
+        gas = memWord(&mut f, gas, u256.from64(b))
+        if gas < 0 { return failed() }
+        sp = dn(sp, 1)
+        u256.store32(offm(f.mem, u64.toUsize(b)), sg(st, sp))
+      }
+      // SWAP1+POP
+      271 => {
+        sp = dn(sp, 1)
+        ss(st, dn(sp, 1), sg(st, sp))
+      }
+      // An undefined opcode or an invalid static jump target
+      272 => { return failed() }
+      // PUSH+ADD
+      273 => { ss(st, dn(sp, 1), u256.add(u256.from64(b), sg(st, dn(sp, 1)))) }
+      // PUSH+SUB
+      274 => { ss(st, dn(sp, 1), u256.sub(u256.from64(b), sg(st, dn(sp, 1)))) }
+      // PUSH+MUL
+      275 => { ss(st, dn(sp, 1), u256.mul(u256.from64(b), sg(st, dn(sp, 1)))) }
+      // PUSH+AND
+      276 => { ss(st, dn(sp, 1), u256.from64(b & sg(st, dn(sp, 1)).a)) }
+      // PUSH+OR
+      277 => {
+        let x = sg(st, dn(sp, 1))
+        ss(st, dn(sp, 1), U256 { a: x.a | b, b: x.b, c: x.c, d: x.d })
+      }
+      // PUSH+SHL
+      278 => { ss(st, dn(sp, 1), u256.opShl(u256.from64(b), sg(st, dn(sp, 1)))) }
+      // PUSH+SHR
+      279 => { ss(st, dn(sp, 1), u256.opShr(u256.from64(b), sg(st, dn(sp, 1)))) }
+      // PUSH+LT
+      280 => { ss(st, dn(sp, 1), u256.from64(b2u(u256.lt(u256.from64(b), sg(st, dn(sp, 1)))))) }
+      // PUSH+GT
+      281 => { ss(st, dn(sp, 1), u256.from64(b2u(u256.gt(u256.from64(b), sg(st, dn(sp, 1)))))) }
+      // PUSH+EQ
+      282 => { ss(st, dn(sp, 1), u256.from64(b2u(u256.eq(u256.from64(b), sg(st, dn(sp, 1)))))) }
+      // PUSH+DIV
+      283 => { ss(st, dn(sp, 1), u256.divide(u256.from64(b), sg(st, dn(sp, 1)), false)) }
+      // Everything that touches the world, memory ranges or other frames.
+      _ => {
+        f.sp = sp
+        f.gas = gas
+        let step = slowOp(&mut w, &mut f, h, b)
+        if step != CONTINUE {
+          if step == HALT { return Result { status: f.status, gas: f.gas, out: f.out } }
+          return failed()
+        }
+        sp = f.sp
+        gas = f.gas
+      }
+    }
+  }
+  return failed()
+}
+
+/// Loads the 32-byte word at `at` of a byte range, zero-filling past its end.
+fn loadPadded(p: [*]const u8, len: usize, at: U256) -> U256 {
+  if !u256.fits64(at) || at.a >= usize.toU64(len) { return u256.zero() }
+  let from = u64.toUsize(at.a)
+  if len - from >= 32 { return u256.load32(off(p, from)) }
+  let buf = pad()
+  unsafe h_zero(buf, 32)
+  unsafe h_copy(buf, off(p, from), len - from)
+  return u256.load32(buf)
+}
+
+fn rlpHead(p: [*]mut u8, n: usize, tag: usize) -> usize {
+  if n < 56 {
+    wb(p, 0, usize.toU8(tag + n))
+    return 1
+  }
+  let mut k: usize = 0
+  let mut x = n
+  while x != 0 {
+    k = k + 1
+    x = x / 256
+  }
+  wb(p, 0, usize.toU8(tag + 55 + k))
+  let mut i: usize = 0
+  x = n
+  while i < k {
+    wb(p, k - i, usize.toU8(x % 256))
+    x = x / 256
+    i = i + 1
+  }
+  return 1 + k
+}
+
+/// Appends RLP([address, [topics...], data]) to the transaction's log buffer.
+fn emitLog(w: &mut World, who: U256, st: [*]mut U256, top: usize, topics: usize, data: [*]const u8, len: usize) -> () {
+  let heads = pad()
+  let single = len == 1 && rb(data, 0) < 128
+  let dn0: usize = if single { 0 } else { rlpHead(heads, len, 128) }
+  let tn = rlpHead(offm(heads, 16), 33 * topics, 192)
+  let body = 21 + tn + 33 * topics + dn0 + len
+  let on = rlpHead(offm(heads, 32), body, 192)
+  if w.logsLen + on + body > w.logsCap {
+    let cap = 2 * (w.logsLen + on + body)
+    let next = alloc(&mut w.arena, cap)
+    unsafe h_copy(next, w.logs, w.logsLen)
+    w.logs = next
+    w.logsCap = cap
+  }
+  let mut p = offm(w.logs, w.logsLen)
+  unsafe h_copy(p, off(heads, 32), on)
+  p = offm(p, on)
+  wb(p, 0, 148)
+  // The address is the low 20 bytes of the word.
+  base.storeBe(p, 1, shl(who.c, 32) | shr(who.b, 32))
+  base.storeBe(p, 9, shl(who.b, 32) | shr(who.a, 32))
+  wb(p, 17, u64.wrappingToU8(shr(who.a, 24)))
+  wb(p, 18, u64.wrappingToU8(shr(who.a, 16)))
+  wb(p, 19, u64.wrappingToU8(shr(who.a, 8)))
+  wb(p, 20, u64.wrappingToU8(who.a))
+  p = offm(p, 21)
+  unsafe h_copy(p, off(heads, 16), tn)
+  p = offm(p, tn)
+  let mut i: usize = 0
+  while i < topics {
+    wb(p, 0, 160)
+    u256.store32(offm(p, 1), sg(st, top - i))
+    p = offm(p, 33)
+    i = i + 1
+  }
+  unsafe h_copy(p, heads, dn0)
+  p = offm(p, dn0)
+  unsafe h_copy(p, data, len)
+  w.logsLen = w.logsLen + on + body
+}
+
+/// The address of a contract created by `from` at `nonce`: the low 160 bits of
+/// keccak(rlp([from, nonce])).
+pub fn createAddress(from: U256, nonce: u64) -> U256 {
+  let buf = pad()
+  let mut k: usize = 0
+  if nonce >= 128 {
+    let mut x = nonce
+    while x != 0 {
+      k = k + 1
+      x = x / 256
+    }
+  }
+  let body = 21 + 1 + k
+  wb(buf, 0, usize.toU8(192 + body))
+  wb(buf, 1, 148)
+  u256.store32(offm(buf, 64), from)
+  unsafe h_copy(offm(buf, 2), off(buf, 76), 20)
+  if nonce == 0 {
+    wb(buf, 22, 128)
+  } else if nonce < 128 {
+    wb(buf, 22, u64.toU8(nonce))
+  } else {
+    wb(buf, 22, usize.toU8(128 + k))
+    let mut i: usize = 0
+    let mut x = nonce
+    while i < k {
+      wb(buf, 22 + k - i, u64.toU8(x % 256))
+      x = x / 256
+      i = i + 1
+    }
+  }
+  return u256.addr(keccak(buf, 1 + body))
+}
+
+/// Charges `fee`. Returns the gas left, or -1 when the frame cannot pay.
+@inlineAlways
+fn pay(gas: i64, fee: i64) -> i64 {
+  if fee > gas { return -1 }
+  return gas - fee
+}
+
+/// The fork-dependent cost of touching an account.
+fn accessCost(w: &mut World, t: &mut Account, legacy: i64) -> i64 {
+  if w.fork >= state.BERLIN { return if warmAccount(&mut w, &mut t) { 100 } else { 2600 } }
+  return legacy
+}
+
+/// Runs one operation that the dispatch loop does not handle inline. The frame holds the stack
+/// depth and gas on entry and on return.
+@inlineNever
+fn slowOp(w: &mut World, f: &mut Frame, h: u64, b: u64) -> u32 {
+  let st = f.stack
+  let mut sp = f.sp
+  let mut gas = f.gas
+  let fork = w.fork
+  let mut meH = f.me
+  let me = mr(&mut meH)
+  match h {
+    // KECCAK256
+    0x20 => {
+      let o = sg(st, sp - 1)
+      let len = sg(st, sp - 2)
+      gas = memTouch(&mut f, gas, o, len)
+      if gas < 0 { return FAIL }
+      let size = u64.toUsize(len.a)
+      gas = pay(gas, 6 * words(size))
+      if gas < 0 { return FAIL }
+      sp = sp - 1
+      let from: [*]const u8 = if size == 0 { emptyBytes() } else { off(f.mem, u64.toUsize(o.a)) }
+      ss(st, sp - 1, keccak(from, size))
+    }
+    // ADDRESS
+    0x30 => {
+      ss(st, sp, me.addr)
+      sp = sp + 1
+    }
+    // BALANCE, EXTCODESIZE, EXTCODECOPY, EXTCODEHASH
+    0x31 | 0x3b | 0x3c | 0x3f => {
+      let mut th = account(&mut w, sg(st, sp - 1))
+      let t = mr(&mut th)
+      let legacy: i64 = if fork >= state.ISTANBUL { 700 } else if h == 0x3f { 400 } else if fork < state.TANGERINE { 20 } else if h == 0x31 { 400 } else { 700 }
+      gas = pay(gas, accessCost(&mut w, &mut t, legacy))
+      if gas < 0 { return FAIL }
+      if h == 0x31 {
+        ss(st, sp - 1, t.balance)
+      } else if h == 0x3b {
+        ss(st, sp - 1, u256.from64(usize.toU64(t.codeLen)))
+      } else if h == 0x3f {
+        let absent = (t.flags & state.EXISTS) == 0 || isEmpty(&t)
+        ss(st, sp - 1, if absent { u256.zero() } else { codeHash(&mut t) })
+      } else {
+        let o = sg(st, sp - 2)
+        let from = sg(st, sp - 3)
+        let len = sg(st, sp - 4)
+        gas = memTouch(&mut f, gas, o, len)
+        if gas < 0 { return FAIL }
+        let size = u64.toUsize(len.a)
+        gas = pay(gas, 3 * words(size))
+        if gas < 0 { return FAIL }
+        if size != 0 { copyPadded(offm(f.mem, u64.toUsize(o.a)), t.code, t.codeLen, from, size) }
+        sp = sp - 4
+      }
+    }
+    // ORIGIN
+    0x32 => {
+      ss(st, sp, w.origin)
+      sp = sp + 1
+    }
+    // CALLER
+    0x33 => {
+      ss(st, sp, f.caller)
+      sp = sp + 1
+    }
+    // CALLVALUE
+    0x34 => {
+      ss(st, sp, f.value)
+      sp = sp + 1
+    }
+    // CALLDATALOAD
+    0x35 => { ss(st, sp - 1, loadPadded(f.input, f.inputLen, sg(st, sp - 1))) }
+    // CALLDATASIZE
+    0x36 => {
+      ss(st, sp, u256.from64(usize.toU64(f.inputLen)))
+      sp = sp + 1
+    }
+    // CALLDATACOPY, CODECOPY, RETURNDATACOPY
+    0x37 | 0x39 | 0x3e => {
+      let o = sg(st, sp - 1)
+      let from = sg(st, sp - 2)
+      let len = sg(st, sp - 3)
+      if h == 0x3e {
+        let have = usize.toU64(f.retLen)
+        if !u256.fits64(from) || !u256.fits64(len) || from.a > have || len.a > have - from.a { return FAIL }
+      }
+      gas = memTouch(&mut f, gas, o, len)
+      if gas < 0 { return FAIL }
+      let size = u64.toUsize(len.a)
+      gas = pay(gas, 3 * words(size))
+      if gas < 0 { return FAIL }
+      if size != 0 {
+        let dst = offm(f.mem, u64.toUsize(o.a))
+        if h == 0x37 {
+          copyPadded(dst, f.input, f.inputLen, from, size)
+        } else if h == 0x39 {
+          copyPadded(dst, f.code, f.codeLen, from, size)
+        } else {
+          copyPadded(dst, f.ret, f.retLen, from, size)
+        }
+      }
+      sp = sp - 3
+    }
+    // CODESIZE
+    0x38 => {
+      ss(st, sp, u256.from64(usize.toU64(f.codeLen)))
+      sp = sp + 1
+    }
+    // GASPRICE
+    0x3a => {
+      ss(st, sp, w.price)
+      sp = sp + 1
+    }
+    // RETURNDATASIZE
+    0x3d => {
+      ss(st, sp, u256.from64(usize.toU64(f.retLen)))
+      sp = sp + 1
+    }
+    // BLOCKHASH
+    0x40 => {
+      let x = sg(st, sp - 1)
+      let mut r = u256.zero()
+      if w.fixtureHashes && u256.lt(x, w.number) && u256.fits64(u256.sub(w.number, x)) && u256.sub(w.number, x).a <= 256 {
+        // EEST defines synthetic ancestors by hashing the decimal block number.
+        let buf = pad()
+        let mut digits: usize = 0
+        let mut v = x.a
+        if v == 0 {
+          wb(buf, 0, 48)
+          digits = 1
+        }
+        while v != 0 {
+          wb(buf, 64 + digits, u64.toU8(48 + v % 10))
+          v = v / 10
+          digits = digits + 1
+        }
+        if x.a != 0 {
+          let mut i: usize = 0
+          while i < digits {
+            wb(buf, i, rb(buf, 64 + digits - 1 - i))
+            i = i + 1
+          }
+        }
+        r = keccak(buf, digits)
+      }
+      ss(st, sp - 1, r)
+    }
+    // COINBASE
+    0x41 => {
+      ss(st, sp, w.coinbase)
+      sp = sp + 1
+    }
+    // TIMESTAMP
+    0x42 => {
+      ss(st, sp, w.time)
+      sp = sp + 1
+    }
+    // NUMBER
+    0x43 => {
+      ss(st, sp, w.number)
+      sp = sp + 1
+    }
+    // PREVRANDAO / DIFFICULTY
+    0x44 => {
+      ss(st, sp, w.random)
+      sp = sp + 1
+    }
+    // GASLIMIT
+    0x45 => {
+      ss(st, sp, w.limit)
+      sp = sp + 1
+    }
+    // CHAINID
+    0x46 => {
+      ss(st, sp, w.chain)
+      sp = sp + 1
+    }
+    // SELFBALANCE
+    0x47 => {
+      ss(st, sp, me.balance)
+      sp = sp + 1
+    }
+    // BASEFEE
+    0x48 => {
+      ss(st, sp, w.base)
+      sp = sp + 1
+    }
+    // BLOBHASH
+    0x49 => {
+      let x = sg(st, sp - 1)
+      let mut r = u256.zero()
+      if u256.fits64(x) && x.a < usize.toU64(w.nhashes) { r = sg(w.hashes, u64.toUsize(x.a)) }
+      ss(st, sp - 1, r)
+    }
+    // BLOBBASEFEE
+    0x4a => {
+      ss(st, sp, w.blobbase)
+      sp = sp + 1
+    }
+    // SLOAD
+    0x54 => {
+      let mut lh = slot(&mut w, &mut me, sg(st, sp - 1))
+      let l = mr(&mut lh)
+      let mut fee: i64 = if fork >= state.ISTANBUL { 800 } else if fork >= state.TANGERINE { 200 } else { 50 }
+      if fork >= state.BERLIN { fee = if warmSlot(&mut w, &mut l) { 100 } else { 2100 } }
+      gas = pay(gas, fee)
+      if gas < 0 { return FAIL }
+      ss(st, sp - 1, l.v)
+    }
+    // SSTORE
+    0x55 => {
+      if f.readonly || (fork >= state.ISTANBUL && gas <= 2300) { return FAIL }
+      let mut lh = slot(&mut w, &mut me, sg(st, sp - 1))
+      let l = mr(&mut lh)
+      let v = sg(st, sp - 2)
+      let read: i64 = if fork >= state.BERLIN { 100 } else if fork >= state.ISTANBUL { 800 } else if fork >= state.TANGERINE { 200 } else { 50 }
+      let reset: i64 = if fork >= state.BERLIN { 2900 } else { 5000 }
+      let refund: i64 = if fork >= state.LONDON { 4800 } else { 15000 }
+      if fork >= state.BERLIN && !warmSlot(&mut w, &mut l) {
+        gas = pay(gas, 2100)
+        if gas < 0 { return FAIL }
+      }
+      let curZero = u256.isZero(l.v)
+      let newZero = u256.isZero(v)
+      if fork < state.ISTANBUL && fork != state.CONSTANTINOPLE {
+        gas = pay(gas, if curZero && !newZero { 20000 } else { 5000 })
+        if gas < 0 { return FAIL }
+        if !curZero && newZero { w.refund = w.refund + refund }
+      } else if u256.eq(v, l.v) {
+        gas = pay(gas, read)
+        if gas < 0 { return FAIL }
+      } else if u256.eq(l.original, l.v) {
+        gas = pay(gas, if curZero { 20000 } else { reset })
+        if gas < 0 { return FAIL }
+        if !curZero && newZero { w.refund = w.refund + refund }
+      } else {
+        gas = pay(gas, read)
+        if gas < 0 { return FAIL }
+        if !u256.isZero(l.original) {
+          if curZero { w.refund = w.refund - refund }
+          if newZero { w.refund = w.refund + refund }
+        }
+        if u256.eq(v, l.original) {
+          let back: i64 = if newZero { 20000 } else { reset }
+          w.refund = w.refund + back - read
+        }
+      }
+      saveU256(&mut w, &mut l.v)
+      l.v = v
+      sp = sp - 2
+    }
+    // TLOAD
+    0x5c => {
+      let mut lh = slot(&mut w, &mut me, sg(st, sp - 1))
+      ss(st, sp - 1, mr(&mut lh).transient)
+    }
+    // TSTORE
+    0x5d => {
+      if f.readonly { return FAIL }
+      let mut lh = slot(&mut w, &mut me, sg(st, sp - 1))
+      let l = mr(&mut lh)
+      saveU256(&mut w, &mut l.transient)
+      l.transient = sg(st, sp - 2)
+      sp = sp - 2
+    }
+    // MCOPY
+    0x5e => {
+      let to = sg(st, sp - 1)
+      let from = sg(st, sp - 2)
+      let len = sg(st, sp - 3)
+      gas = memTouch(&mut f, gas, to, len)
+      if gas < 0 { return FAIL }
+      gas = memTouch(&mut f, gas, from, len)
+      if gas < 0 { return FAIL }
+      let size = u64.toUsize(len.a)
+      gas = pay(gas, 3 * words(size))
+      if gas < 0 { return FAIL }
+      if size != 0 { unsafe h_move(offm(f.mem, u64.toUsize(to.a)), off(f.mem, u64.toUsize(from.a)), size) }
+      sp = sp - 3
+    }
+    // LOG0..LOG4
+    0xa0..=0xa4 => {
+      if f.readonly { return FAIL }
+      let topics = u64.toUsize(h - 0xa0)
+      let o = sg(st, sp - 1)
+      let len = sg(st, sp - 2)
+      gas = memTouch(&mut f, gas, o, len)
+      if gas < 0 { return FAIL }
+      let size = u64.toUsize(len.a)
+      gas = pay(gas, 375 * (1 + usize.toI64(topics)) + 8 * usize.toI64(size))
+      if gas < 0 { return FAIL }
+      let data: [*]const u8 = if size == 0 { emptyBytes() } else { off(f.mem, u64.toUsize(o.a)) }
+      emitLog(&mut w, me.addr, st, dn(sp, 3), topics, data, size)
+      sp = sp - 2 - topics
+    }
+    // CREATE, CREATE2
+    0xf0 | 0xf5 => {
+      if f.readonly { return FAIL }
+      let v = sg(st, sp - 1)
+      let o = sg(st, sp - 2)
+      let len = sg(st, sp - 3)
+      let salt = if h == 0xf5 { sg(st, sp - 4) } else { u256.zero() }
+      // The result replaces the deepest argument.
+      let drops: usize = if h == 0xf5 { 3 } else { 2 }
+      sp = sp - drops
+      if fork >= state.SHANGHAI && (!u256.fits64(len) || len.a > 49152) { return FAIL }
+      gas = memTouch(&mut f, gas, o, len)
+      if gas < 0 { return FAIL }
+      let size = u64.toUsize(len.a)
+      let initFee: i64 = if fork >= state.SHANGHAI { 2 } else { 0 }
+      let hashFee: i64 = if h == 0xf5 { 6 } else { 0 }
+      let perWord = initFee + hashFee
+      gas = pay(gas, words(size) * perWord)
+      if gas < 0 { return FAIL }
+      f.ret = emptyBytes()
+      f.retLen = 0
+      let init: [*]const u8 = if size == 0 { emptyBytes() } else { off(f.mem, u64.toUsize(o.a)) }
+      if u256.lt(me.balance, v) || f.depth >= 1024 || me.nonce == 0xffffffffffffffff {
+        ss(st, sp - 1, u256.zero())
+      } else {
+        let mut addr = u256.zero()
+        if h == 0xf0 {
+          addr = createAddress(me.addr, me.nonce)
+        } else {
+          let codeHashWord = keccak(init, size)
+          let buf = pad()
+          u256.store32(buf, me.addr)
+          wb(buf, 11, 255)
+          u256.store32(offm(buf, 32), salt)
+          u256.store32(offm(buf, 64), codeHashWord)
+          addr = u256.addr(keccak(off(buf, 11), 85))
+        }
+        saveWord(&mut w, &mut me.nonce)
+        me.nonce = me.nonce + 1
+        let mut th = account(&mut w, addr)
+        if fork >= state.BERLIN { drop warmAccount(&mut w, mr(&mut th)) }
+        let give: i64 = if fork >= state.TANGERINE { gas - gas / 64 } else { gas }
+        gas = gas - give
+        let mut child = newFrame(th)
+        child.caller = me.addr
+        child.value = v
+        child.code = init
+        child.codeLen = size
+        child.gas = give
+        child.depth = f.depth + 1
+        child.stack = stackAt(st, sp)
+        let z = invoke(&mut w, &mut child, addr, h)
+        gas = gas + z.gas
+        if z.status == -1 {
+          f.ret = z.out.p
+          f.retLen = z.out.n
+        }
+        ss(st, sp - 1, if z.status == 1 { addr } else { u256.zero() })
+      }
+    }
+    // CALL, CALLCODE, DELEGATECALL, STATICCALL
+    0xf1 | 0xf2 | 0xf4 | 0xfa => {
+      let at: usize = if h <= 0xf2 { 3 } else { 2 }
+      let request = sg(st, sp - 1)
+      let addr = u256.addr(sg(st, sp - 2))
+      let v = if at == 3 { sg(st, sp - 3) } else { u256.zero() }
+      let hasValue = !u256.isZero(v)
+      if f.readonly && h == 0xf1 && hasValue { return FAIL }
+      let inOff = sg(st, sp - at - 1)
+      let inLen = sg(st, sp - at - 2)
+      let outOff = sg(st, sp - at - 3)
+      let outLen = sg(st, sp - at - 4)
+      // The result replaces the deepest argument.
+      sp = sp - at - 3
+      gas = memTouch(&mut f, gas, inOff, inLen)
+      if gas < 0 { return FAIL }
+      gas = memTouch(&mut f, gas, outOff, outLen)
+      if gas < 0 { return FAIL }
+      let mut th = account(&mut w, addr)
+      let t = mr(&mut th)
+      let legacy: i64 = if fork >= state.TANGERINE { 700 } else { 40 }
+      gas = pay(gas, accessCost(&mut w, &mut t, legacy))
+      if gas < 0 { return FAIL }
+      if isDelegated(&w, &t) {
+        let mut dh = account(&mut w, delegate(&t))
+        gas = pay(gas, if warmAccount(&mut w, mr(&mut dh)) { 100 } else { 2600 })
+        if gas < 0 { return FAIL }
+      }
+      if h == 0xf1 {
+        let fresh = if fork >= state.SPURIOUS { hasValue && isEmpty(&t) } else { (t.flags & state.EXISTS) == 0 }
+        if fresh {
+          gas = pay(gas, 25000)
+          if gas < 0 { return FAIL }
+        }
+      }
+      if hasValue {
+        gas = pay(gas, 9000)
+        if gas < 0 { return FAIL }
+      }
+      let tooMuch = !u256.fits64(request) || request.a > i64.toU64(gas)
+      if fork < state.TANGERINE && tooMuch { return FAIL }
+      let cap: i64 = if fork >= state.TANGERINE { gas - gas / 64 } else { gas }
+      let give: i64 = if !u256.fits64(request) || request.a > i64.toU64(cap) { cap } else { u64.toI64(request.a) }
+      gas = gas - give
+      let inSize = u64.toUsize(inLen.a)
+      let mut child = newFrame(if h == 0xf2 || h == 0xf4 { f.me } else { th })
+      child.caller = if h == 0xf4 { f.caller } else { me.addr }
+      child.value = if h == 0xf4 { f.value } else { v }
+      child.input = if inSize == 0 { emptyBytes() } else { off(f.mem, u64.toUsize(inOff.a)) }
+      child.inputLen = inSize
+      let stipend: i64 = if hasValue { 2300 } else { 0 }
+      child.gas = give + stipend
+      child.depth = f.depth + 1
+      child.readonly = f.readonly || h == 0xfa
+      child.owner = th
+      child.stack = stackAt(st, sp)
+      let z = invoke(&mut w, &mut child, addr, h)
+      gas = gas + z.gas
+      f.ret = z.out.p
+      f.retLen = z.out.n
+      let outSize = u64.toUsize(outLen.a)
+      if z.out.n != 0 && outSize != 0 {
+        unsafe h_copy(offm(f.mem, u64.toUsize(outOff.a)), z.out.p, if z.out.n < outSize { z.out.n } else { outSize })
+      }
+      ss(st, sp - 1, u256.from64(b2u(z.status == 1)))
+    }
+    // RETURN, REVERT
+    0xf3 | 0xfd => {
+      let o = sg(st, sp - 1)
+      let len = sg(st, sp - 2)
+      gas = memTouch(&mut f, gas, o, len)
+      if gas < 0 { return FAIL }
+      let size = u64.toUsize(len.a)
+      f.status = if h == 0xf3 { 1 } else { -1 }
+      f.gas = gas
+      f.out = if size == 0 { noBytes() } else { dupBytes(&mut w.arena, off(f.mem, u64.toUsize(o.a)), size) }
+      return HALT
+    }
+    // SELFDESTRUCT
+    0xff => {
+      if f.readonly { return FAIL }
+      let mut th = account(&mut w, sg(st, sp - 1))
+      let t = mr(&mut th)
+      if fork >= state.BERLIN && !warmAccount(&mut w, &mut t) {
+        gas = pay(gas, 2600)
+        if gas < 0 { return FAIL }
+      }
+      if fork >= state.TANGERINE {
+        gas = pay(gas, 5000)
+        if gas < 0 { return FAIL }
+        let fresh = if fork >= state.SPURIOUS { isEmpty(&t) && !u256.isZero(me.balance) } else { (t.flags & state.EXISTS) == 0 }
+        if fresh {
+          gas = pay(gas, 25000)
+          if gas < 0 { return FAIL }
+        }
+      }
+      if !u256.isZero(me.balance) || fork < state.SPURIOUS || (t.flags & state.EXISTS) != 0 { touch(&mut w, &mut t) }
+      // A beneficiary that is the contract itself keeps the balance unless the account dies below.
+      if !u256.eq(t.addr, me.addr) {
+        saveU256(&mut w, &mut t.balance)
+        saveU256(&mut w, &mut me.balance)
+        let v = me.balance
+        me.balance = u256.zero()
+        t.balance = u256.add(t.balance, v)
+      }
+      if fork < state.CANCUN || (me.flags & state.CREATED) != 0 {
+        if fork < state.LONDON && (me.flags & state.DESTROYED) == 0 { w.refund = w.refund + 24000 }
+        saveWord(&mut w, &mut me.flags)
+        me.flags = me.flags | state.DESTROYED
+        saveU256(&mut w, &mut me.balance)
+        me.balance = u256.zero()
+      }
+      f.status = 1
+      f.gas = gas
+      f.out = noBytes()
+      return HALT
+    }
+    _ => { return FAIL }
+  }
+  f.sp = sp
+  f.gas = gas
+  return CONTINUE
+}

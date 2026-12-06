@@ -1,0 +1,245 @@
+//! RLP encoding and the Merkle Patricia state root.
+//!
+//! The root is computed from scratch over the sorted keys of the final state: one recursive pass
+//! builds each node's RLP, hashing nodes of 32 bytes or more.
+
+import silk.mem.pointer { Pointer }
+import silk.num.u64
+import silk.num.u8
+import silk.num.usize
+import base { mr, nn, rb, wb, off, offm, manyOf, noBytes, Bytes, h_copy, h_sort_key32 }
+import base
+import u256 { U256 }
+import u256
+import keccak { keccak }
+import state { World, Arena, Chunk, alloc, clearArena, codeHash }
+import state
+
+/// One trie entry: a 32-byte hashed key and its RLP value. C layout, so the host can sort entries
+/// by their leading key bytes.
+extern "C" struct Pair {
+  key: [u8; 32],
+  p: [*]const u8,
+  n: usize,
+}
+
+/// Encodes a byte string or, with `list`, wraps an encoded payload as a list.
+pub fn rlp(a: &mut Arena, d: Bytes, list: bool) -> Bytes {
+  if !list && d.n == 1 && rb(d.p, 0) < 128 { return state.dupBytes(&mut a, d.p, 1) }
+  let tag: usize = if list { 192 } else { 128 }
+  let mut k: usize = 0
+  if d.n >= 56 {
+    let mut x = d.n
+    while x != 0 {
+      k = k + 1
+      x = x / 256
+    }
+  }
+  let p = alloc(&mut a, 1 + k + d.n)
+  let lead: usize = if k != 0 { tag + 55 + k } else { tag + d.n }
+  wb(p, 0, usize.toU8(lead))
+  let mut i: usize = 0
+  let mut x = d.n
+  while i < k {
+    wb(p, k - i, usize.toU8(x % 256))
+    x = x / 256
+    i = i + 1
+  }
+  unsafe h_copy(offm(p, 1 + k), d.p, d.n)
+  return Bytes { p: p, n: 1 + k + d.n }
+}
+
+/// Encodes an integer as its shortest big-endian byte string.
+pub fn rlpInt(a: &mut Arena, v: U256) -> Bytes {
+  let buf = alloc(&mut a, 32)
+  u256.store32(buf, v)
+  let skip = u64.toUsize(u256.clz(v) / 8)
+  return rlp(&mut a, Bytes { p: off(buf, skip), n: 32 - skip }, false)
+}
+
+/// Encodes a 32-byte word as a full-width byte string.
+pub fn rlpWord(a: &mut Arena, v: U256) -> Bytes {
+  let buf = alloc(&mut a, 33)
+  wb(buf, 0, 160)
+  u256.store32(offm(buf, 1), v)
+  return Bytes { p: buf, n: 33 }
+}
+
+/// Joins `count` byte ranges.
+pub fn concat(a: &mut Arena, parts: &[Bytes], count: usize) -> Bytes {
+  let mut len: usize = 0
+  let mut i: usize = 0
+  while i < count {
+    len = len + parts[i].n
+    i = i + 1
+  }
+  let p = alloc(&mut a, len)
+  let mut at: usize = 0
+  i = 0
+  while i < count {
+    unsafe h_copy(offm(p, at), parts[i].p, parts[i].n)
+    at = at + parts[i].n
+    i = i + 1
+  }
+  return Bytes { p: p, n: len }
+}
+
+fn rlpList(a: &mut Arena, parts: &[Bytes], count: usize) -> Bytes {
+  let body = concat(&mut a, parts, count)
+  return rlp(&mut a, body, true)
+}
+
+@inlineAlways
+fn pairAt(p: [*]mut Pair, i: usize) -> *mut Pair {
+  unsafe { return Pointer.atMut(p, i) }
+}
+
+@inlineAlways
+fn pairsFrom(p: [*]mut Pair, i: usize) -> [*]mut Pair {
+  unsafe { return Pointer.assumeManyMut(Pointer.atMut(p, i)) }
+}
+
+fn nib(p: [*]mut Pair, i: usize, d: usize) -> usize {
+  let mut ph = pairAt(p, i)
+  let byte = u8.toUsize(mr(&mut ph).key[d / 2])
+  return if d % 2 == 0 { byte / 16 } else { byte % 16 }
+}
+
+fn node(a: &mut Arena, p: [*]mut Pair, n: usize, depth: usize) -> Bytes {
+  let mut end = depth
+  while end < 64 && nib(p, 0, end) == nib(p, n - 1, end) { end = end + 1 }
+  let mut out = noBytes()
+  if n == 1 || end > depth {
+    let key = state.allocZero(&mut a, 64)
+    let len = end - depth
+    let leafFlag: usize = if n == 1 { 32 } else { 0 }
+    let oddFlag: usize = if len % 2 == 1 { 16 } else { 0 }
+    let flag = leafFlag + oddFlag
+    wb(key, 0, usize.toU8(flag))
+    let mut i: usize = 0
+    while i < len {
+      let k = i + 2 - len % 2
+      let v = nib(p, 0, depth + i)
+      let cur = u8.toUsize(rb(key, k / 2))
+      let placed: usize = if k % 2 == 0 { v * 16 } else { v }
+      wb(key, k / 2, usize.toU8(cur | placed))
+      i = i + 1
+    }
+    let mut parts: [Bytes; 2] = [noBytes(); 2]
+    parts[0] = rlp(&mut a, Bytes { p: key, n: 1 + len / 2 }, false)
+    if n == 1 {
+      let mut ph = pairAt(p, 0)
+      let leaf = mr(&mut ph)
+      parts[1] = rlp(&mut a, Bytes { p: leaf.p, n: leaf.n }, false)
+    } else {
+      parts[1] = node(&mut a, p, n, end)
+    }
+    out = rlpList(&mut a, &parts, 2)
+  } else {
+    let mut parts: [Bytes; 17] = [noBytes(); 17]
+    let empty = rlpInt(&mut a, u256.zero())
+    let mut i: usize = 0
+    let mut j: usize = 0
+    while j < 16 {
+      let start = i
+      while i < n && nib(p, i, depth) == j { i = i + 1 }
+      parts[j] = if i > start { node(&mut a, pairsFrom(p, start), i - start, depth + 1) } else { empty }
+      j = j + 1
+    }
+    parts[16] = empty
+    out = rlpList(&mut a, &parts, 17)
+  }
+  if depth != 0 && out.n >= 32 { return rlpWord(&mut a, keccak(out.p, out.n)) }
+  return out
+}
+
+fn root(a: &mut Arena, p: [*]mut Pair, n: usize) -> U256 {
+  if n == 0 {
+    let one = alloc(&mut a, 1)
+    wb(one, 0, 128)
+    return keccak(one, 1)
+  }
+  unsafe { h_sort_key32(Intrinsic.pointerReinterpret<[*]mut Pair, [*]mut u8>(p), n, base.sizeOf<Pair>()) }
+  let b = node(&mut a, p, n, 0)
+  return keccak(b.p, b.n)
+}
+
+fn setKey(pair: &mut Pair, hash: U256, a: &mut Arena) -> () {
+  let buf = alloc(&mut a, 32)
+  u256.store32(buf, hash)
+  let mut i: usize = 0
+  while i < 32 {
+    pair.key[i] = rb(buf, i)
+    i = i + 1
+  }
+}
+
+/// The state root of every live account in the world.
+pub fn stateRoot(w: &mut World) -> U256 {
+  let mut tmp = Arena { head: Pointer.null<Chunk>() }
+  let mut count: usize = 0
+  let mut i: usize = 0
+  while i < 1024 {
+    let mut cur = w.accounts[i]
+    while !Pointer.isNull(cur) {
+      let mut ah = nn(cur)
+      let x = mr(&mut ah)
+      count = count + 1
+      cur = x.next
+    }
+    i = i + 1
+  }
+  let pairs = manyOf<Pair>(alloc(&mut tmp, (count + 1) * base.sizeOf<Pair>()))
+  let word = alloc(&mut tmp, 32)
+  let mut n: usize = 0
+  i = 0
+  while i < 1024 {
+    let mut cur = w.accounts[i]
+    while !Pointer.isNull(cur) {
+      let mut ah = nn(cur)
+      let x = mr(&mut ah)
+      cur = x.next
+      let gone = (x.flags & state.EXISTS) == 0 || (x.flags & state.DESTROYED) != 0
+      let swept = w.fork >= state.SPURIOUS && (x.flags & state.TOUCHED) != 0 && state.isEmpty(&x)
+      if gone || swept { continue }
+      let slots = manyOf<Pair>(alloc(&mut tmp, (x.count + 1) * base.sizeOf<Pair>()))
+      let mut m: usize = 0
+      let mut j: usize = 0
+      while j < x.cap {
+        let entry = state.slotAt(&x, j)
+        j = j + 1
+        if Pointer.isNull(entry) { continue }
+        let mut sh = nn(entry)
+        let s = mr(&mut sh)
+        if u256.isZero(s.v) { continue }
+        u256.store32(word, s.k)
+        let mut ph = pairAt(slots, m)
+        let pair = mr(&mut ph)
+        setKey(&mut pair, keccak(word, 32), &mut tmp)
+        let val = rlpInt(&mut tmp, s.v)
+        pair.p = val.p
+        pair.n = val.n
+        m = m + 1
+      }
+      let mut fields: [Bytes; 4] = [noBytes(); 4]
+      fields[0] = rlpInt(&mut tmp, u256.from64(x.nonce))
+      fields[1] = rlpInt(&mut tmp, x.balance)
+      let storageRoot = root(&mut tmp, slots, m)
+      fields[2] = rlpWord(&mut tmp, storageRoot)
+      let hashOfCode = codeHash(&mut x)
+      fields[3] = rlpWord(&mut tmp, hashOfCode)
+      u256.store32(word, x.addr)
+      let mut ph = pairAt(pairs, n)
+      let pair = mr(&mut ph)
+      setKey(&mut pair, keccak(off(word, 12), 20), &mut tmp)
+      let val = rlpList(&mut tmp, &fields, 4)
+      pair.p = val.p
+      pair.n = val.n
+      n = n + 1
+    }
+    i = i + 1
+  }
+  let h = root(&mut tmp, pairs, n)
+  clearArena(&mut tmp)
+  return h
+}

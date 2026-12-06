@@ -1,0 +1,570 @@
+//! The 256-bit EVM word: four 64-bit limbs, least significant first.
+//!
+//! Every operation has a one-limb fast path where the operands allow it. Division is Knuth's
+//! algorithm D over 64-bit limbs; the 128-by-64 step is built from two 64-by-32 divisions because
+//! Silk has no 128-bit integer.
+
+import silk.core.ownership { Copy }
+import silk.num.u64
+import silk.num.u32
+import silk.num.u8
+import silk.num.usize
+import base { wadd, wsub, wmul, shl, shr, b2u, rb, loadBe, storeBe }
+
+/// One EVM word. `a` holds bits 0..63 and `d` holds bits 192..255.
+pub struct U256 {
+  pub a: u64,
+  pub b: u64,
+  pub c: u64,
+  pub d: u64,
+}
+impl Copy for U256 {}
+
+/// A quotient and remainder of one limb each.
+struct QR {
+  q: u64,
+  r: u64,
+}
+impl Copy for QR {}
+
+const ALL: u64 = 0xffffffffffffffff
+const LOW32: u64 = 0xffffffff
+const SIGN: u64 = 0x8000000000000000
+
+@inlineAlways
+pub fn zero() -> U256 { return U256 { a: 0, b: 0, c: 0, d: 0 } }
+
+@inlineAlways
+pub fn from64(x: u64) -> U256 { return U256 { a: x, b: 0, c: 0, d: 0 } }
+
+@inlineAlways
+pub fn isZero(x: U256) -> bool { return (x.a | x.b | x.c | x.d) == 0 }
+
+@inlineAlways
+pub fn fits64(x: U256) -> bool { return (x.b | x.c | x.d) == 0 }
+
+@inlineAlways
+pub fn eq(x: U256, y: U256) -> bool {
+  return ((x.a ^ y.a) | (x.b ^ y.b) | (x.c ^ y.c) | (x.d ^ y.d)) == 0
+}
+
+@inlineAlways
+pub fn lt(x: U256, y: U256) -> bool {
+  if x.d != y.d { return x.d < y.d }
+  if x.c != y.c { return x.c < y.c }
+  if x.b != y.b { return x.b < y.b }
+  return x.a < y.a
+}
+
+@inlineAlways
+pub fn gt(x: U256, y: U256) -> bool { return lt(y, x) }
+
+@inlineAlways
+pub fn isNeg(x: U256) -> bool { return (x.d & SIGN) != 0 }
+
+@inlineAlways
+pub fn slt(x: U256, y: U256) -> bool {
+  let nx = isNeg(x)
+  let ny = isNeg(y)
+  if nx != ny { return nx }
+  return lt(x, y)
+}
+
+@inlineAlways
+pub fn add(x: U256, y: U256) -> U256 {
+  let a = wadd(x.a, y.a)
+  let c0 = b2u(a < x.a)
+  let b1 = wadd(x.b, y.b)
+  let b = wadd(b1, c0)
+  let c1 = b2u(b1 < x.b) | b2u(b < b1)
+  let c2s = wadd(x.c, y.c)
+  let c = wadd(c2s, c1)
+  let c2 = b2u(c2s < x.c) | b2u(c < c2s)
+  let d = wadd(wadd(x.d, y.d), c2)
+  return U256 { a: a, b: b, c: c, d: d }
+}
+
+@inlineAlways
+pub fn sub(x: U256, y: U256) -> U256 {
+  let a = wsub(x.a, y.a)
+  let w0 = b2u(x.a < y.a)
+  let b1 = wsub(x.b, y.b)
+  let b = wsub(b1, w0)
+  let w1 = b2u(x.b < y.b) | b2u(b1 < w0)
+  let c1 = wsub(x.c, y.c)
+  let c = wsub(c1, w1)
+  let w2 = b2u(x.c < y.c) | b2u(c1 < w1)
+  let d = wsub(wsub(x.d, y.d), w2)
+  return U256 { a: a, b: b, c: c, d: d }
+}
+
+@inlineAlways
+pub fn neg(x: U256) -> U256 { return sub(zero(), x) }
+
+@inlineAlways
+pub fn and(x: U256, y: U256) -> U256 { return U256 { a: x.a & y.a, b: x.b & y.b, c: x.c & y.c, d: x.d & y.d } }
+
+@inlineAlways
+pub fn or(x: U256, y: U256) -> U256 { return U256 { a: x.a | y.a, b: x.b | y.b, c: x.c | y.c, d: x.d | y.d } }
+
+@inlineAlways
+pub fn xor(x: U256, y: U256) -> U256 { return U256 { a: x.a ^ y.a, b: x.b ^ y.b, c: x.c ^ y.c, d: x.d ^ y.d } }
+
+@inlineAlways
+pub fn not(x: U256) -> U256 { return U256 { a: ~x.a, b: ~x.b, c: ~x.c, d: ~x.d } }
+
+@inlineAlways
+fn hi(x: u64, y: u64) -> u64 { return u64.multiplyHigh(x, y) }
+
+/// The low 256 bits of the product.
+pub fn mul(x: U256, y: U256) -> U256 {
+  if (x.b | x.c | x.d | y.b | y.c | y.d) == 0 {
+    return U256 { a: wmul(x.a, y.a), b: hi(x.a, y.a), c: 0, d: 0 }
+  }
+  // Column sums with carries, truncated at 256 bits.
+  let r0 = wmul(x.a, y.a)
+  let k = hi(x.a, y.a)
+  // Column 1.
+  let t1 = wmul(x.a, y.b)
+  let s1 = wadd(k, t1)
+  let k2 = wadd(hi(x.a, y.b), b2u(s1 < k))
+  let t2 = wmul(x.b, y.a)
+  let r1 = wadd(s1, t2)
+  let k2b = wadd(hi(x.b, y.a), b2u(r1 < s1))
+  // Column 2: k2 + k2b + three low products. Carries beyond go to column 3.
+  let mut c3: u64 = 0
+  let mut r2 = wadd(k2, k2b)
+  c3 = wadd(c3, b2u(r2 < k2))
+  let p20 = wmul(x.a, y.c)
+  let u1 = wadd(r2, p20)
+  c3 = wadd(c3, b2u(u1 < r2))
+  let p21 = wmul(x.b, y.b)
+  let u2 = wadd(u1, p21)
+  c3 = wadd(c3, b2u(u2 < u1))
+  let p22 = wmul(x.c, y.a)
+  let u3 = wadd(u2, p22)
+  c3 = wadd(c3, b2u(u3 < u2))
+  r2 = u3
+  // Column 3 wraps: only low halves and the high halves of column 2 matter.
+  let mut r3 = c3
+  r3 = wadd(r3, hi(x.a, y.c))
+  r3 = wadd(r3, hi(x.b, y.b))
+  r3 = wadd(r3, hi(x.c, y.a))
+  r3 = wadd(r3, wmul(x.a, y.d))
+  r3 = wadd(r3, wmul(x.b, y.c))
+  r3 = wadd(r3, wmul(x.c, y.b))
+  r3 = wadd(r3, wmul(x.d, y.a))
+  return U256 { a: r0, b: r1, c: r2, d: r3 }
+}
+
+/// Limb `i` of a word, zero past the top.
+@inlineAlways
+fn limb(x: U256, i: u64) -> u64 {
+  return match i {
+    0 => x.a
+    1 => x.b
+    2 => x.c
+    3 => x.d
+    _ => 0
+  }
+}
+
+/// `x << n` for `n < 256`.
+pub fn shlBits(x: U256, n: u64) -> U256 {
+  let w = n / 64
+  let s = n % 64
+  if s == 0 {
+    return match w {
+      0 => x
+      1 => U256 { a: 0, b: x.a, c: x.b, d: x.c }
+      2 => U256 { a: 0, b: 0, c: x.a, d: x.b }
+      _ => U256 { a: 0, b: 0, c: 0, d: x.a }
+    }
+  }
+  let r = 64 - s
+  let l0 = shl(x.a, s)
+  let l1 = shl(x.b, s) | shr(x.a, r)
+  let l2 = shl(x.c, s) | shr(x.b, r)
+  let l3 = shl(x.d, s) | shr(x.c, r)
+  return match w {
+    0 => U256 { a: l0, b: l1, c: l2, d: l3 }
+    1 => U256 { a: 0, b: l0, c: l1, d: l2 }
+    2 => U256 { a: 0, b: 0, c: l0, d: l1 }
+    _ => U256 { a: 0, b: 0, c: 0, d: l0 }
+  }
+}
+
+/// `x >> n` for `n < 256`, filling with `fill` (zero, or all ones for an arithmetic shift).
+pub fn shrFill(x: U256, n: u64, fill: u64) -> U256 {
+  let w = n / 64
+  let s = n % 64
+  if s == 0 {
+    return match w {
+      0 => x
+      1 => U256 { a: x.b, b: x.c, c: x.d, d: fill }
+      2 => U256 { a: x.c, b: x.d, c: fill, d: fill }
+      _ => U256 { a: x.d, b: fill, c: fill, d: fill }
+    }
+  }
+  let r = 64 - s
+  let l0 = shr(x.a, s) | shl(x.b, r)
+  let l1 = shr(x.b, s) | shl(x.c, r)
+  let l2 = shr(x.c, s) | shl(x.d, r)
+  let l3 = shr(x.d, s) | shl(fill, r)
+  return match w {
+    0 => U256 { a: l0, b: l1, c: l2, d: l3 }
+    1 => U256 { a: l1, b: l2, c: l3, d: fill }
+    2 => U256 { a: l2, b: l3, c: fill, d: fill }
+    _ => U256 { a: l3, b: fill, c: fill, d: fill }
+  }
+}
+
+/// EVM SHL: `value << shift`, zero when the shift is 256 or more.
+@inlineAlways
+pub fn opShl(shift: U256, value: U256) -> U256 {
+  if !fits64(shift) || shift.a >= 256 { return zero() }
+  return shlBits(value, shift.a)
+}
+
+/// EVM SHR: `value >> shift`, zero when the shift is 256 or more.
+@inlineAlways
+pub fn opShr(shift: U256, value: U256) -> U256 {
+  if !fits64(shift) || shift.a >= 256 { return zero() }
+  return shrFill(value, shift.a, 0)
+}
+
+/// EVM SAR: arithmetic right shift.
+@inlineAlways
+pub fn opSar(shift: U256, value: U256) -> U256 {
+  let fill: u64 = if isNeg(value) { ALL } else { 0 }
+  if !fits64(shift) || shift.a >= 256 { return U256 { a: fill, b: fill, c: fill, d: fill } }
+  return shrFill(value, shift.a, fill)
+}
+
+/// EVM BYTE: byte `index` of `value`, counting from the most significant.
+@inlineAlways
+pub fn opByte(index: U256, value: U256) -> U256 {
+  if !fits64(index) || index.a >= 32 { return zero() }
+  let bit = 248 - 8 * index.a
+  return from64(shr(limb(value, bit / 64), bit % 64) & 0xff)
+}
+
+/// EVM SIGNEXTEND: extend the sign of byte `index` of `value`.
+pub fn opSignExtend(index: U256, value: U256) -> U256 {
+  if !fits64(index) || index.a >= 31 { return value }
+  let bit = 8 * index.a + 7
+  let w = bit / 64
+  let s = bit % 64
+  let word = limb(value, w)
+  let negative = (shr(word, s) & 1) != 0
+  let mask: u64 = if s == 63 { ALL } else { wsub(shl(1, s + 1), 1) }
+  let fill: u64 = if negative { ALL } else { 0 }
+  let low: u64 = if negative { word | ~mask } else { word & mask }
+  return match w {
+    0 => U256 { a: low, b: fill, c: fill, d: fill }
+    1 => U256 { a: value.a, b: low, c: fill, d: fill }
+    2 => U256 { a: value.a, b: value.b, c: low, d: fill }
+    _ => U256 { a: value.a, b: value.b, c: value.c, d: low }
+  }
+}
+
+/// Leading zero bits, 256 for zero.
+pub fn clz(x: U256) -> u64 {
+  if x.d != 0 { return u32.toU64(u64.leadingZeros(x.d)) }
+  if x.c != 0 { return 64 + u32.toU64(u64.leadingZeros(x.c)) }
+  if x.b != 0 { return 128 + u32.toU64(u64.leadingZeros(x.b)) }
+  if x.a != 0 { return 192 + u32.toU64(u64.leadingZeros(x.a)) }
+  return 256
+}
+
+/// The number of significant bytes.
+@inlineAlways
+pub fn byteLen(x: U256) -> u64 { return 32 - clz(x) / 8 }
+
+/// Divides `hi:lo` by `d`. The caller guarantees `hi < d`, so the quotient fits one limb.
+fn div128(hi0: u64, lo: u64, d0: u64) -> QR {
+  if hi0 == 0 { return QR { q: lo / d0, r: lo % d0 } }
+  let s = u32.toU64(u64.leadingZeros(d0))
+  let d = shl(d0, s)
+  let vn1 = shr(d, 32)
+  let vn0 = d & LOW32
+  let un32: u64 = if s == 0 { hi0 } else { shl(hi0, s) | shr(lo, 64 - s) }
+  let un10 = shl(lo, s)
+  let un1 = shr(un10, 32)
+  let un0 = un10 & LOW32
+  let mut q1 = un32 / vn1
+  let mut rhat = wsub(un32, wmul(q1, vn1))
+  while shr(q1, 32) != 0 || wmul(q1, vn0) > (shl(rhat, 32) | un1) {
+    q1 = wsub(q1, 1)
+    rhat = wadd(rhat, vn1)
+    if shr(rhat, 32) != 0 { break }
+  }
+  let un21 = wsub(wadd(shl(un32, 32), un1), wmul(q1, d))
+  let mut q0 = un21 / vn1
+  rhat = wsub(un21, wmul(q0, vn1))
+  while shr(q0, 32) != 0 || wmul(q0, vn0) > (shl(rhat, 32) | un0) {
+    q0 = wsub(q0, 1)
+    rhat = wadd(rhat, vn1)
+    if shr(rhat, 32) != 0 { break }
+  }
+  let rem = shr(wsub(wadd(shl(un21, 32), un0), wmul(q0, d)), s)
+  return QR { q: wadd(shl(q1, 32), q0), r: rem }
+}
+
+/// Knuth D. `u` holds `m` limbs of dividend with one spare limb above them; `v` holds `n >= 1`
+/// limbs with a nonzero top limb, and `m >= n`. On return `q` holds the quotient and the low `n`
+/// limbs of `u` hold the remainder.
+fn divLimbs(u: &mut [u64; 9], m: usize, v: &mut [u64; 4], n: usize, q: &mut [u64; 9]) -> () {
+  if n == 1 {
+    let d = v[0]
+    let mut carry: u64 = 0
+    let mut j = m
+    while j > 0 {
+      j = j - 1
+      let step = div128(carry, u[j], d)
+      q[j] = step.q
+      carry = step.r
+      u[j] = 0
+    }
+    u[0] = carry
+    return ()
+  }
+  // Normalize so the top divisor limb has its high bit set.
+  let s = u32.toU64(u64.leadingZeros(v[n - 1]))
+  if s != 0 {
+    let r = 64 - s
+    let mut i = n - 1
+    while i > 0 {
+      v[i] = shl(v[i], s) | shr(v[i - 1], r)
+      i = i - 1
+    }
+    v[0] = shl(v[0], s)
+    u[m] = shr(u[m - 1], r)
+    i = m - 1
+    while i > 0 {
+      u[i] = shl(u[i], s) | shr(u[i - 1], r)
+      i = i - 1
+    }
+    u[0] = shl(u[0], s)
+  } else {
+    u[m] = 0
+  }
+  let vTop = v[n - 1]
+  let vNext = v[n - 2]
+  let mut j = m - n + 1
+  while j > 0 {
+    j = j - 1
+    let uTop = u[j + n]
+    let uMid = u[j + n - 1]
+    let uLow = u[j + n - 2]
+    let mut digit: u64 = ALL
+    let mut rhat: u64 = 0
+    let mut check = true
+    if uTop < vTop {
+      let step = div128(uTop, uMid, vTop)
+      digit = step.q
+      rhat = step.r
+    } else {
+      rhat = wadd(uMid, vTop)
+      check = rhat >= uMid
+    }
+    while check {
+      let ph = hi(digit, vNext)
+      let pl = wmul(digit, vNext)
+      if ph > rhat || (ph == rhat && pl > uLow) {
+        digit = wsub(digit, 1)
+        let next = wadd(rhat, vTop)
+        check = next >= rhat
+        rhat = next
+      } else {
+        check = false
+      }
+    }
+    // Multiply and subtract.
+    let mut borrow: u64 = 0
+    let mut i: usize = 0
+    while i < n {
+      let pl = wmul(digit, v[i])
+      let ph = hi(digit, v[i])
+      let t = wadd(pl, borrow)
+      let carry = wadd(ph, b2u(t < pl))
+      let cur = u[j + i]
+      u[j + i] = wsub(cur, t)
+      borrow = wadd(carry, b2u(cur < t))
+      i = i + 1
+    }
+    if uTop < borrow {
+      digit = wsub(digit, 1)
+      let mut carry: u64 = 0
+      i = 0
+      while i < n {
+        let cur = u[j + i]
+        let s1 = wadd(cur, v[i])
+        let s2 = wadd(s1, carry)
+        carry = b2u(s1 < cur) | b2u(s2 < s1)
+        u[j + i] = s2
+        i = i + 1
+      }
+    }
+    u[j + n] = 0
+    q[j] = digit
+  }
+  // Denormalize the remainder.
+  if s != 0 {
+    let r = 64 - s
+    let mut i: usize = 0
+    while i + 1 < n {
+      u[i] = shr(u[i], s) | shl(u[i + 1], r)
+      i = i + 1
+    }
+    u[n - 1] = shr(u[n - 1], s)
+  }
+}
+
+@inlineAlways
+fn limbCount(x: U256) -> usize {
+  if x.d != 0 { return 4 }
+  if x.c != 0 { return 3 }
+  if x.b != 0 { return 2 }
+  if x.a != 0 { return 1 }
+  return 0
+}
+
+/// Quotient (or remainder when `rem`) of `x / y`; zero when `y` is zero.
+pub fn divide(x: U256, y: U256, rem: bool) -> U256 {
+  if fits64(y) {
+    let d = y.a
+    if d == 0 { return zero() }
+    if fits64(x) {
+      return from64(if rem { x.a % d } else { x.a / d })
+    }
+  }
+  if lt(x, y) { return if rem { x } else { zero() } }
+  let mut u: [u64; 9] = [x.a, x.b, x.c, x.d, 0, 0, 0, 0, 0]
+  let mut v: [u64; 4] = [y.a, y.b, y.c, y.d]
+  let mut q: [u64; 9] = [0; 9]
+  divLimbs(&mut u, limbCount(x), &mut v, limbCount(y), &mut q)
+  if rem { return U256 { a: u[0], b: u[1], c: u[2], d: u[3] } }
+  return U256 { a: q[0], b: q[1], c: q[2], d: q[3] }
+}
+
+/// Signed quotient or remainder with EVM rounding toward zero.
+pub fn sdivide(x: U256, y: U256, rem: bool) -> U256 {
+  let nx = isNeg(x)
+  let ny = isNeg(y)
+  let ax = if nx { neg(x) } else { x }
+  let ay = if ny { neg(y) } else { y }
+  let r = divide(ax, ay, rem)
+  let flip = if rem { nx } else { nx != ny }
+  return if flip { neg(r) } else { r }
+}
+
+/// The remainder of an up to eight-limb value by a nonzero modulus.
+fn reduce(u: &mut [u64; 9], m: U256) -> U256 {
+  let mut used: usize = 8
+  while used > 0 && u[used - 1] == 0 { used = used - 1 }
+  let n = limbCount(m)
+  if used < n { return U256 { a: u[0], b: u[1], c: u[2], d: u[3] } }
+  let mut v: [u64; 4] = [m.a, m.b, m.c, m.d]
+  let mut q: [u64; 9] = [0; 9]
+  divLimbs(&mut u, used, &mut v, n, &mut q)
+  return U256 { a: u[0], b: u[1], c: u[2], d: u[3] }
+}
+
+/// `(x + y) mod m`, zero when `m` is zero.
+pub fn addmod(x: U256, y: U256, m: U256) -> U256 {
+  if isZero(m) { return zero() }
+  let s = add(x, y)
+  let carry = b2u(lt(s, x))
+  if carry == 0 && fits64(s) && fits64(m) { return from64(s.a % m.a) }
+  let mut u: [u64; 9] = [s.a, s.b, s.c, s.d, carry, 0, 0, 0, 0]
+  return reduce(&mut u, m)
+}
+
+/// `(x * y) mod m`, zero when `m` is zero.
+pub fn mulmod(x: U256, y: U256, m: U256) -> U256 {
+  if isZero(m) { return zero() }
+  let xs: [u64; 4] = [x.a, x.b, x.c, x.d]
+  let ys: [u64; 4] = [y.a, y.b, y.c, y.d]
+  let mut u: [u64; 9] = [0; 9]
+  let mut i: usize = 0
+  while i < 4 {
+    let mut carry: u64 = 0
+    let xi = xs[i]
+    if xi != 0 {
+      let mut j: usize = 0
+      while j < 4 {
+        let pl = wmul(xi, ys[j])
+        let ph = hi(xi, ys[j])
+        let t = wadd(u[i + j], pl)
+        let c1 = b2u(t < pl)
+        let t2 = wadd(t, carry)
+        let c2 = b2u(t2 < t)
+        u[i + j] = t2
+        carry = wadd(wadd(ph, c1), c2)
+        j = j + 1
+      }
+      u[i + 4] = carry
+    }
+    i = i + 1
+  }
+  return reduce(&mut u, m)
+}
+
+/// `base ** exponent` modulo 2^256.
+pub fn exp(base0: U256, exponent: U256) -> U256 {
+  let mut base = base0
+  let mut e = exponent
+  let mut r = from64(1)
+  while !isZero(e) {
+    if (e.a & 1) != 0 { r = mul(r, base) }
+    base = mul(base, base)
+    e = shrFill(e, 1, 0)
+  }
+  return r
+}
+
+/// Reads a big-endian 32-byte word at any alignment.
+@inlineAlways
+pub fn load32(p: [*]const u8) -> U256 {
+  return U256 { a: loadBe(p, 24), b: loadBe(p, 16), c: loadBe(p, 8), d: loadBe(p, 0) }
+}
+
+/// Writes a big-endian 32-byte word at any alignment.
+@inlineAlways
+pub fn store32(p: [*]mut u8, x: U256) -> () {
+  storeBe(p, 0, x.d)
+  storeBe(p, 8, x.c)
+  storeBe(p, 16, x.b)
+  storeBe(p, 24, x.a)
+}
+
+/// Reads `n <= 32` big-endian bytes as a word.
+pub fn loadN(p: [*]const u8, n: usize) -> U256 {
+  if n == 32 { return load32(p) }
+  let mut r = zero()
+  let mut i: usize = 0
+  while i < n {
+    let bit = usize.toU64(8 * (n - 1 - i))
+    let v = shl(u8.toU64(rb(p, i)), bit % 64)
+    match bit / 64 {
+      0 => { r.a = r.a | v }
+      1 => { r.b = r.b | v }
+      2 => { r.c = r.c | v }
+      _ => { r.d = r.d | v }
+    }
+    i = i + 1
+  }
+  return r
+}
+
+/// The low 160 bits: an address.
+@inlineAlways
+pub fn addr(x: U256) -> U256 { return U256 { a: x.a, b: x.b, c: x.c & LOW32, d: 0 } }
+
+/// The value as a size, or `usize` maximum when it does not fit 32 bits.
+@inlineAlways
+pub fn toSize(x: U256) -> usize {
+  if !fits64(x) || x.a > LOW32 { return 0xffffffffffffffff }
+  return u64.toUsize(x.a)
+}

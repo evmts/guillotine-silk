@@ -1,0 +1,249 @@
+//! The parallel EEST state-test runner.
+//!
+//! Workers are forked processes that share one atomic file cursor and a set of counters. Each
+//! worker reads a fixture, runs every Frontier through Osaka post case, and compares the
+//! exception, state root and log hash.
+
+import silk.mem.pointer { Pointer }
+import silk.num.u64
+import silk.num.i64
+import silk.num.usize
+import base { J, Bytes, mr, nn, rb, rw, noBytes, h_argc, h_argv, h_json_read, h_json_root, h_json_free, h_walk, h_walk_path, h_shared, h_fetch_add, h_fork_workers, h_join_workers, h_exit, cstrEq, bytesEq }
+import base
+import u256
+import keccak { keccak }
+import state { newWorld, freeWorld }
+import state
+import json
+import trie { rlp, stateRoot }
+import tx { transaction, initAccount, blobFee, exceptionName }
+import fmt { newOut, put, putBytes, putU64, flush, parseInt }
+
+/// The fork index of a post-state fork name, or 99 for an unknown name.
+fn forkOf(name: Bytes) -> u32 {
+  if bytesEq(name, b"Frontier") { return state.FRONTIER }
+  if bytesEq(name, b"Homestead") { return state.HOMESTEAD }
+  if bytesEq(name, b"TangerineWhistle") { return state.TANGERINE }
+  if bytesEq(name, b"SpuriousDragon") { return state.SPURIOUS }
+  if bytesEq(name, b"Byzantium") { return state.BYZANTIUM }
+  if bytesEq(name, b"Constantinople") { return state.CONSTANTINOPLE }
+  if bytesEq(name, b"ConstantinopleFix") { return state.PETERSBURG }
+  if bytesEq(name, b"Istanbul") { return state.ISTANBUL }
+  if bytesEq(name, b"Berlin") { return state.BERLIN }
+  if bytesEq(name, b"London") { return state.LONDON }
+  if bytesEq(name, b"Paris") { return state.PARIS }
+  if bytesEq(name, b"Shanghai") { return state.SHANGHAI }
+  if bytesEq(name, b"Cancun") { return state.CANCUN }
+  if bytesEq(name, b"Prague") { return state.PRAGUE }
+  if bytesEq(name, b"Osaka") { return state.OSAKA }
+  return 99
+}
+
+/// Does `hay` contain `needle`?
+fn contains(hay: Bytes, needle: Bytes) -> bool {
+  if needle.n == 0 { return true }
+  if needle.n > hay.n { return false }
+  let mut i: usize = 0
+  while i + needle.n <= hay.n {
+    let mut j: usize = 0
+    while j < needle.n && rb(hay.p, i + j) == rb(needle.p, j) { j = j + 1 }
+    if j == needle.n { return true }
+    i = i + 1
+  }
+  return false
+}
+
+/// Is `got` one of the `|`-separated names in `want`? An absent expectation matches only a valid
+/// transaction.
+fn matches(hasWant: bool, want: Bytes, code: u32) -> bool {
+  if !hasWant { return code == 0 }
+  if code == 0 { return false }
+  let got = exceptionName(code)
+  let mut at: usize = 0
+  while at < want.n {
+    let mut end = at
+    while end < want.n && rb(want.p, end) != 124 { end = end + 1 }
+    if end - at == got.n {
+      let mut j: usize = 0
+      while j < got.n && rb(want.p, at + j) == rb(got.p, j) { j = j + 1 }
+      if j == got.n { return true }
+    }
+    at = end + 1
+  }
+  return false
+}
+
+/// Runs one post case. Returns whether it passed.
+fn runCase(t: ?*mut J, p: ?*mut J, h: u32, tier: u32, forkName: Bytes, name: Bytes, index: usize) -> bool {
+  let world = newWorld(h, tier)
+  let mut wh = world
+  let w = mr(&mut wh)
+  w.chain = u256.from64(1)
+  w.fixtureHashes = true
+  let env = json.get(t, b"env")
+  w.coinbase = json.num(json.get(env, b"currentCoinbase"))
+  w.time = json.num(json.get(env, b"currentTimestamp"))
+  w.number = json.num(json.get(env, b"currentNumber"))
+  w.limit = json.num(json.get(env, b"currentGasLimit"))
+  w.random = if h >= state.PARIS { json.num(json.get(env, b"currentRandom")) } else { json.num(json.get(env, b"currentDifficulty")) }
+  w.base = if h >= state.LONDON { json.num(json.get(env, b"currentBaseFee")) } else { u256.zero() }
+  if h >= state.CANCUN { w.blobbase = blobFee(h, json.num(json.get(env, b"currentExcessBlobGas"))) }
+  let it = json.iter(json.get(t, b"pre"))
+  while true {
+    let mut key = Pointer.null<J>()
+    let v = json.next(it, &mut key)
+    if Pointer.isNull(v) { break }
+    initAccount(&mut w, json.num(key), v)
+  }
+  let code = transaction(&mut w, json.get(t, b"transaction"), p)
+  let wantValue = json.get(p, b"expectException")
+  let hasWant = json.kind(wantValue) == json.STRING
+  let want = json.str(wantValue)
+  let logs = rlp(&mut w.arena, Bytes { p: w.logs, n: w.logsLen }, true)
+  let stateOk = u256.eq(stateRoot(&mut w), json.num(json.get(p, b"hash")))
+  let logsOk = u256.eq(keccak(logs.p, logs.n), json.num(json.get(p, b"logs")))
+  let exceptionOk = matches(hasWant, want, code)
+  let ok = stateOk && logsOk && exceptionOk
+  if !ok {
+    let mut o = newOut()
+    put(&mut o, b"FAIL ")
+    putBytes(&mut o, forkName)
+    put(&mut o, b" ")
+    putBytes(&mut o, name)
+    put(&mut o, b" #")
+    putU64(&mut o, usize.toU64(index))
+    put(&mut o, b" state=")
+    putU64(&mut o, base.b2u(stateOk))
+    put(&mut o, b" logs=")
+    putU64(&mut o, base.b2u(logsOk))
+    put(&mut o, b" got=")
+    putBytes(&mut o, exceptionName(code))
+    put(&mut o, b" expected=")
+    if hasWant { putBytes(&mut o, want) } else { put(&mut o, b"valid") }
+    put(&mut o, b"\n")
+    flush(&mut o, 2)
+    unsafe base.h_free(o.p)
+  }
+  freeWorld(world)
+  return ok
+}
+
+/// Atomically adds `x` to shared counter `i` and returns its previous value.
+fn bump(counters: [*]mut u64, i: usize, x: u64) -> u64 {
+  unsafe { return h_fetch_add(Pointer.atMut(counters, i), x) }
+}
+
+/// Runs every selected case of one fixture file and adds the outcomes to the shared counters.
+fn runFile(path: [*]const u8, filter: Bytes, tier: u32, counters: [*]mut u64) -> () {
+  let doc = unsafe h_json_read(path)
+  if Pointer.isNull(doc) {
+    drop bump(counters, 3, 1)
+    return ()
+  }
+  let pathBytes = Bytes { p: path, n: unsafe base.strlen(path) }
+  let mut passed: u64 = 0
+  let mut failed: u64 = 0
+  let mut errors: u64 = 0
+  let tests = json.iter(unsafe h_json_root(nn(doc)))
+  while true {
+    let mut key = Pointer.null<J>()
+    let t = json.next(tests, &mut key)
+    if Pointer.isNull(t) { break }
+    let name = json.str(key)
+    if !contains(name, filter) && !contains(pathBytes, filter) { continue }
+    let posts = json.iter(json.get(t, b"post"))
+    while true {
+      let mut forkKey = Pointer.null<J>()
+      let cases = json.next(posts, &mut forkKey)
+      if Pointer.isNull(cases) { break }
+      let forkName = json.str(forkKey)
+      // Amsterdam is past the Frontier..Osaka target range.
+      if bytesEq(forkName, b"Amsterdam") { continue }
+      let h = forkOf(forkName)
+      if h == 99 {
+        errors = errors + 1
+        base.err(b"unknown fork in fixture\n")
+        continue
+      }
+      let each = json.iter(cases)
+      let mut index: usize = 0
+      while true {
+        let mut unused = Pointer.null<J>()
+        let p = json.next(each, &mut unused)
+        if Pointer.isNull(p) { break }
+        if runCase(t, p, h, tier, forkName, name, index) { passed = passed + 1 } else { failed = failed + 1 }
+        index = index + 1
+      }
+    }
+  }
+  unsafe h_json_free(nn(doc))
+  drop bump(counters, 1, passed)
+  drop bump(counters, 2, failed)
+  drop bump(counters, 3, errors)
+}
+
+/// `guillotine-silk-eest --dir <fixtures> [--threads N] [--filter text] [--tier adaptive|0|1]`
+pub fn eestMain() -> i32 {
+  let argc = unsafe h_argc()
+  let mut dir: [*]const u8 = base.emptyBytes()
+  let mut hasDir = false
+  let mut workers: i64 = 4
+  let mut filter = noBytes()
+  let mut tier = state.TIER_ADAPTIVE
+  let mut i: i32 = 1
+  while i + 1 < argc {
+    let k = unsafe h_argv(i)
+    let v = unsafe h_argv(i + 1)
+    if cstrEq(k, b"--dir") {
+      dir = v
+      hasDir = true
+    } else if cstrEq(k, b"--threads") {
+      workers = parseInt(v)
+    } else if cstrEq(k, b"--filter") {
+      filter = Bytes { p: v, n: unsafe base.strlen(v) }
+    } else if cstrEq(k, b"--tier") {
+      if cstrEq(v, b"0") {
+        tier = state.TIER_FORCE0
+      } else if cstrEq(v, b"1") {
+        tier = state.TIER_FORCE1
+      } else if cstrEq(v, b"adaptive") {
+        tier = state.TIER_ADAPTIVE
+      } else {
+        return 2
+      }
+    } else {
+      return 2
+    }
+    i = i + 2
+  }
+  if !hasDir || workers < 1 || workers > 256 { return 2 }
+  let files = unsafe h_walk(dir)
+  if files < 0 { return 2 }
+  // Shared words: 0 file cursor, 1 passed, 2 failed, 3 errors.
+  let counters = unsafe h_shared(8)
+  let me = unsafe h_fork_workers(i64.toI32(workers))
+  while true {
+    let x = bump(counters, 0, 1)
+    if x >= i64.toU64(files) { break }
+    runFile(unsafe h_walk_path(u64.toUsize(x)), filter, tier, counters)
+  }
+  if me != 0 {
+    unsafe h_exit(0)
+    return 0
+  }
+  let crashed = unsafe h_join_workers()
+  let passed = rw(counters, 1)
+  let failed = rw(counters, 2)
+  let errors = rw(counters, 3)
+  let mut o = newOut()
+  put(&mut o, b"EEST SUMMARY: passed=")
+  putU64(&mut o, passed)
+  put(&mut o, b" failed=")
+  putU64(&mut o, failed)
+  put(&mut o, b" total=")
+  putU64(&mut o, passed + failed)
+  put(&mut o, b"\n")
+  flush(&mut o, 1)
+  if crashed != 0 || errors != 0 || failed != 0 || passed == 0 { return 1 }
+  return 0
+}
