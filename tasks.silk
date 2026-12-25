@@ -1,0 +1,35 @@
+import std.build
+import std.fs
+
+fn configure(b: &mut build.Build) -> i32 {
+  // Resolve the native host relative to this checkout. A baseline run from a
+  // different directory must never pick up the current build's shared library.
+  var host = match fs.joinPath(b.alloc(), b.projectRoot(), "build/libguillotine.so") {
+    .Ok(path) => path,
+    .Err(_) => { return 1 },
+  }
+  var native: [1]str = { host.asStr() }
+  match b.addExe({
+    .name = "guillotine-silk",
+    .entry = "src/main.silk",
+    .root = "src",
+    .out = "build/guillotine-silk",
+    .linkFlags = native,
+  }) {
+    .Ok(_) => {},
+    .Err(_) => { return 1 },
+  }
+  return match b.addTest({
+    .name = "unit",
+    .entry = "src/tests.silk",
+    .root = "src",
+    .linkFlags = native,
+  }) {
+    .Ok(_) => 0,
+    .Err(_) => 1,
+  }
+}
+
+fn main(argc: i32, argv: **u8) -> i32 {
+  return build.runMain(argc, argv, configure)
+}

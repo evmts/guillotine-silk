@@ -3,6 +3,7 @@
 # in each tier mode. Extra arguments go to the runner, for example:
 #   scripts/eest.sh --filter stSStoreTest
 #   TIERS="1" scripts/eest.sh
+set -euo pipefail
 cd "$(dirname "$0")/.."
 TIERS="${TIERS:-adaptive 0 1}"
 NEED_EEST=1 ./scripts/cf_run.sh "

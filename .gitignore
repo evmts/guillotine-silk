@@ -4,3 +4,5 @@ build/
 *.a
 *.profraw
 *.profdata
+
+.silk-cache/

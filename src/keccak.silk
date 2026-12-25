@@ -2,17 +2,13 @@
 //!
 //! The permutation keeps all 25 lanes in locals so the optimizer holds them in registers.
 
-import silk.num.u64
-import silk.num.u8
-import silk.num.usize
 import base { rb, loadLe }
-import u256 { U256 }
+import word { U256 }
 
-@inlineAlways
-fn rotl(x: u64, n: u64) -> u64 { return u64.rotateLeft(x, n) }
+inline fn rotl(x: u64, n: u64) -> u64 { return ((x << n) | (x >> (64 - n))) }
 
-fn roundConstants() -> [u64; 24] {
-  return [
+fn roundConstants() -> [24]u64 {
+  return {
     0x0000000000000001,
     0x0000000000008082,
     0x800000000000808a,
@@ -37,49 +33,49 @@ fn roundConstants() -> [u64; 24] {
     0x8000000000008080,
     0x0000000080000001,
     0x8000000080008008,
-  ]
+  }
 }
 
 /// Keccak-f[1600] over the sponge state.
-fn permute(st: &mut [u64; 25]) -> () {
-  let rc = roundConstants()
-  let mut s0 = st[0]
-  let mut s1 = st[1]
-  let mut s2 = st[2]
-  let mut s3 = st[3]
-  let mut s4 = st[4]
-  let mut s5 = st[5]
-  let mut s6 = st[6]
-  let mut s7 = st[7]
-  let mut s8 = st[8]
-  let mut s9 = st[9]
-  let mut s10 = st[10]
-  let mut s11 = st[11]
-  let mut s12 = st[12]
-  let mut s13 = st[13]
-  let mut s14 = st[14]
-  let mut s15 = st[15]
-  let mut s16 = st[16]
-  let mut s17 = st[17]
-  let mut s18 = st[18]
-  let mut s19 = st[19]
-  let mut s20 = st[20]
-  let mut s21 = st[21]
-  let mut s22 = st[22]
-  let mut s23 = st[23]
-  let mut s24 = st[24]
-  let mut round: usize = 0
-  while round < 24 {
-    let c0 = s0 ^ s5 ^ s10 ^ s15 ^ s20
-    let c1 = s1 ^ s6 ^ s11 ^ s16 ^ s21
-    let c2 = s2 ^ s7 ^ s12 ^ s17 ^ s22
-    let c3 = s3 ^ s8 ^ s13 ^ s18 ^ s23
-    let c4 = s4 ^ s9 ^ s14 ^ s19 ^ s24
-    let d0 = c4 ^ rotl(c1, 1)
-    let d1 = c0 ^ rotl(c2, 1)
-    let d2 = c1 ^ rotl(c3, 1)
-    let d3 = c2 ^ rotl(c4, 1)
-    let d4 = c3 ^ rotl(c0, 1)
+fn permute(st: &mut [25]u64) -> void {
+  var rc = roundConstants()
+  var s0 = st[0]
+  var s1 = st[1]
+  var s2 = st[2]
+  var s3 = st[3]
+  var s4 = st[4]
+  var s5 = st[5]
+  var s6 = st[6]
+  var s7 = st[7]
+  var s8 = st[8]
+  var s9 = st[9]
+  var s10 = st[10]
+  var s11 = st[11]
+  var s12 = st[12]
+  var s13 = st[13]
+  var s14 = st[14]
+  var s15 = st[15]
+  var s16 = st[16]
+  var s17 = st[17]
+  var s18 = st[18]
+  var s19 = st[19]
+  var s20 = st[20]
+  var s21 = st[21]
+  var s22 = st[22]
+  var s23 = st[23]
+  var s24 = st[24]
+  var round: usize = 0
+  while (round < 24) {
+    var c0 = s0 ^ s5 ^ s10 ^ s15 ^ s20
+    var c1 = s1 ^ s6 ^ s11 ^ s16 ^ s21
+    var c2 = s2 ^ s7 ^ s12 ^ s17 ^ s22
+    var c3 = s3 ^ s8 ^ s13 ^ s18 ^ s23
+    var c4 = s4 ^ s9 ^ s14 ^ s19 ^ s24
+    var d0 = c4 ^ rotl(c1, 1)
+    var d1 = c0 ^ rotl(c2, 1)
+    var d2 = c1 ^ rotl(c3, 1)
+    var d3 = c2 ^ rotl(c4, 1)
+    var d4 = c3 ^ rotl(c0, 1)
     s0 = s0 ^ d0
     s1 = s1 ^ d1
     s2 = s2 ^ d2
@@ -105,7 +101,7 @@ fn permute(st: &mut [u64; 25]) -> () {
     s22 = s22 ^ d2
     s23 = s23 ^ d3
     s24 = s24 ^ d4
-    let t = s1
+    var t = s1
     s1 = rotl(s6, 44)
     s6 = rotl(s9, 20)
     s9 = rotl(s22, 61)
@@ -130,31 +126,31 @@ fn permute(st: &mut [u64; 25]) -> () {
     s11 = rotl(s7, 6)
     s7 = rotl(s10, 3)
     s10 = rotl(t, 1)
-    let e0 = s0 ^ (~s1 & s2)
-    let e1 = s1 ^ (~s2 & s3)
-    let e2 = s2 ^ (~s3 & s4)
-    let e3 = s3 ^ (~s4 & s0)
-    let e4 = s4 ^ (~s0 & s1)
-    let e5 = s5 ^ (~s6 & s7)
-    let e6 = s6 ^ (~s7 & s8)
-    let e7 = s7 ^ (~s8 & s9)
-    let e8 = s8 ^ (~s9 & s5)
-    let e9 = s9 ^ (~s5 & s6)
-    let e10 = s10 ^ (~s11 & s12)
-    let e11 = s11 ^ (~s12 & s13)
-    let e12 = s12 ^ (~s13 & s14)
-    let e13 = s13 ^ (~s14 & s10)
-    let e14 = s14 ^ (~s10 & s11)
-    let e15 = s15 ^ (~s16 & s17)
-    let e16 = s16 ^ (~s17 & s18)
-    let e17 = s17 ^ (~s18 & s19)
-    let e18 = s18 ^ (~s19 & s15)
-    let e19 = s19 ^ (~s15 & s16)
-    let e20 = s20 ^ (~s21 & s22)
-    let e21 = s21 ^ (~s22 & s23)
-    let e22 = s22 ^ (~s23 & s24)
-    let e23 = s23 ^ (~s24 & s20)
-    let e24 = s24 ^ (~s20 & s21)
+    var e0 = s0 ^ (~s1 & s2)
+    var e1 = s1 ^ (~s2 & s3)
+    var e2 = s2 ^ (~s3 & s4)
+    var e3 = s3 ^ (~s4 & s0)
+    var e4 = s4 ^ (~s0 & s1)
+    var e5 = s5 ^ (~s6 & s7)
+    var e6 = s6 ^ (~s7 & s8)
+    var e7 = s7 ^ (~s8 & s9)
+    var e8 = s8 ^ (~s9 & s5)
+    var e9 = s9 ^ (~s5 & s6)
+    var e10 = s10 ^ (~s11 & s12)
+    var e11 = s11 ^ (~s12 & s13)
+    var e12 = s12 ^ (~s13 & s14)
+    var e13 = s13 ^ (~s14 & s10)
+    var e14 = s14 ^ (~s10 & s11)
+    var e15 = s15 ^ (~s16 & s17)
+    var e16 = s16 ^ (~s17 & s18)
+    var e17 = s17 ^ (~s18 & s19)
+    var e18 = s18 ^ (~s19 & s15)
+    var e19 = s19 ^ (~s15 & s16)
+    var e20 = s20 ^ (~s21 & s22)
+    var e21 = s21 ^ (~s22 & s23)
+    var e22 = s22 ^ (~s23 & s24)
+    var e23 = s23 ^ (~s24 & s20)
+    var e24 = s24 ^ (~s20 & s21)
     s0 = e0
     s1 = e1
     s2 = e2
@@ -210,16 +206,19 @@ fn permute(st: &mut [u64; 25]) -> () {
   st[24] = s24
 }
 
+fn finish(st: &mut [25]u64) -> U256
+pub inline fn emptyHash() -> U256
+
 /// The Keccak-256 digest of `n` bytes at `p`, as a big-endian word.
-pub fn keccak(p: [*]const u8, n: usize) -> U256 {
-  if n == 0 { return emptyHash() }
-  let mut st: [u64; 25] = [0; 25]
-  if n == 32 || n == 64 {
+pub fn keccak(p: *const u8, n: usize) -> U256 {
+  if (n == 0) { return emptyHash() }
+  var st: [25]u64 = {}
+  if (n == 32 || n == 64) {
     st[0] = loadLe(p, 0)
     st[1] = loadLe(p, 8)
     st[2] = loadLe(p, 16)
     st[3] = loadLe(p, 24)
-    if n == 64 {
+    if (n == 64) {
       st[4] = loadLe(p, 32)
       st[5] = loadLe(p, 40)
       st[6] = loadLe(p, 48)
@@ -231,10 +230,10 @@ pub fn keccak(p: [*]const u8, n: usize) -> U256 {
     st[16] = 0x8000000000000000
     return finish(&mut st)
   }
-  let mut at: usize = 0
-  while n - at >= 136 {
-    let mut i: usize = 0
-    while i < 17 {
+  var at: usize = 0
+  while (n - at >= 136) {
+    var i: usize = 0
+    while (i < 17) {
       st[i] = st[i] ^ loadLe(p, at + 8 * i)
       i = i + 1
     }
@@ -242,31 +241,30 @@ pub fn keccak(p: [*]const u8, n: usize) -> U256 {
     at = at + 136
   }
   // The last block: whole lanes, then the partial lane with the padding bits.
-  let left = n - at
-  let mut lane: usize = 0
-  while (lane + 1) * 8 <= left {
+  var left = n - at
+  var lane: usize = 0
+  while ((lane + 1) * 8 <= left) {
     st[lane] = st[lane] ^ loadLe(p, at + 8 * lane)
     lane = lane + 1
   }
-  let mut v: u64 = 0
-  let mut k = lane * 8
-  while k < left {
-    v = v | u64.shiftLeft(u8.toU64(rb(p, at + k)), usize.toU64(8 * (k - lane * 8)))
+  var v: u64 = 0
+  var k = lane * 8
+  while (k < left) {
+    v = v | (@cast<u64>(rb(p, at + k)) << (@cast<u64>(8 * (k - lane * 8))))
     k = k + 1
   }
-  v = v | u64.shiftLeft(1, usize.toU64(8 * (left - lane * 8)))
+  v = v | (@cast<u64>(1) << (@cast<u64>(8 * (left - lane * 8))))
   st[lane] = st[lane] ^ v
   st[16] = st[16] ^ 0x8000000000000000
   return finish(&mut st)
 }
 
-fn finish(st: &mut [u64; 25]) -> U256 {
-  permute(&mut st)
-  return U256 { a: u64.byteSwap(st[3]), b: u64.byteSwap(st[2]), c: u64.byteSwap(st[1]), d: u64.byteSwap(st[0]) }
+fn finish(st: &mut [25]u64) -> U256 {
+  permute(st)
+  return U256 { .a = @bswap(st[3]), .b = @bswap(st[2]), .c = @bswap(st[1]), .d = @bswap(st[0]) }
 }
 
 /// The digest of the empty string.
-@inlineAlways
-pub fn emptyHash() -> U256 {
-  return U256 { a: 0x7bfad8045d85a470, b: 0xe500b653ca82273b, c: 0x927e7db2dcc703c0, d: 0xc5d2460186f7233c }
+pub inline fn emptyHash() -> U256 {
+  return U256 { .a = 0x7bfad8045d85a470, .b = 0xe500b653ca82273b, .c = 0x927e7db2dcc703c0, .d = 0xc5d2460186f7233c }
 }

@@ -6,7 +6,7 @@ Open-source **Silk** (`silk-lang/silk`, systems language with explicit ownership
 
 1. **Cloudflare Containers ONLY (`./scripts/cf_run.sh`):**
    - NEVER compile Silk/C or download EEST fixtures locally on the Mac!
-   - ALWAYS run `silk check`, `silk test`, `silk build --release`, EEST (`NEED_EEST=1 ./scripts/cf_run.sh '...'`), and benchmarks (`NEED_BENCH=1 ./scripts/cf_run.sh '...'`) inside Cloudflare Containers via `./scripts/cf_run.sh`.
+   - ALWAYS run `silk -fsyntax-only src/main.silk`, `silk test --backend=llvm -O2`, `silk build --backend=llvm -O3`, EEST (`NEED_EEST=1 ./scripts/cf_run.sh '...'`), and benchmarks (`NEED_BENCH=1 ./scripts/cf_run.sh '...'`) inside Cloudflare Containers via `./scripts/cf_run.sh`.
 2. **Use `jj` ONLY (never raw `git`):**
    - Always commit and push verified milestones directly to `main` via `jj` (`jj --no-pager describe -m "..."`, `jj --no-pager bookmark set main -r @`, `jj --no-pager git push --bookmark main`, `jj --no-pager new`).
 3. **Zero Tolerance:**
@@ -26,12 +26,12 @@ Open-source **Silk** (`silk-lang/silk`, systems language with explicit ownership
 ## Cloudflare Container Environment
 
 Inside `./scripts/cf_run.sh`:
-- **Silk toolchain:** `/opt/silk/bin/silk` (`SILK_HOME=/opt/silk`, pinned to `0.1.0-dev.119` or installed `dev` toolchain)
+- **Silk toolchain:** `/opt/silk/bin/silk` (`SILK_HOME=/opt/silk`, release ID and SHA-256 pinned in `scripts/cf_run.sh`)
 - **Native C Crypto Deps (`/opt/evm-deps`):**
   - Prebuilt static archives: `libsecp256k1.a`, `libblst.a`, `libckzg.a`, `libmcl.a`, `libyyjson.a`, `trusted_setup.txt` + headers in `/opt/evm-deps/include`
   - System libraries: `libgmp-dev` (`-lgmp`), `libssl-dev` (`-lcrypto`), `clang`, `lld`, `python3`
-  - `scripts/cf_run.sh` automatically registers `[native.override.evm_deps] path = "/opt/evm-deps"` in `$SILK_HOME/native-overrides.toml`!
-  - In `build.silk`, use `Plan.compileNative(...)`, `Plan.linkArchive(native, sourcePath("evm_deps:lib/libsecp256k1.a"))`, `Plan.linkLibrary(native, "gmp")`, etc. (see `/Users/williamcory/silk/reference/unsafe-intrinsics-and-targets.md` lines 1187–1260 and `/Users/williamcory/silk/stdlib/silk/build/plan.silk`). Note: Silk's stdlib also ships pure-Silk `silk.crypto.{sha3,sha2,ripemd160,blake2b,secp256k1,p256,modular}` — use pure Silk where fast/clean AND/OR link `/opt/evm-deps` C crypto for BN254 (`libmcl.a`), BLS12-381 (`libblst.a`), KZG (`libckzg.a`), `secp256k1`, `gmp`, `crypto` (just like `guillotine-swift` and `guillotine-cpp`!).
+  - `scripts/cf_run.sh` restores the native bundle or runs `scripts/deps.sh` to rebuild it from checksum-pinned sources.
+  - `scripts/build.sh` compiles the host shim and precompiles with Clang 19. In `tasks.silk`, keep the same `linkFlags` for the executable and the unit tests. Run `./scripts/check.sh` for the complete build and test sequence.
 - **EEST Fixtures (`NEED_EEST=1`):** `/tmp/eest/fixtures/state_tests/` (`tests@v21.0.3`, **66,652** Frontier..Osaka state-test post cases across 10,693 JSON files; ignore `Amsterdam` which is outside Frontier..Osaka).
 - **Benchmark Harness (`NEED_BENCH=1`):**
   - Zig reference binary: `/tmp/bins/guillotine-compare`

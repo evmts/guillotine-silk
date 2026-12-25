@@ -1,5 +1,20 @@
 # Silk compiler and toolchain notes from guillotine-silk
 
+## Compiler build 11720-b28c078ec86d
+
+The LLVM backend emits opaque pointers. Debian 12’s default Clang 14 rejects this bitcode
+with “Opaque pointers are only supported in -opaque-pointers mode”. The Cloudflare script
+selects Clang and LLD 19 for both the unit tests and release build.
+
+Linking the native archives directly via `TargetSpec.linkFlags` with `-lcrypto`, `-lgmp`
+and `-lstdc++` fails on Debian 12. Even with the host library search paths specified,
+LLD rejects versioned GLIBC references from the host's shared libraries when linking
+against Silk’s libc stubs. Reproduce with a target that links the host objects and the
+libraries listed in `scripts/build.sh` directly using `silk build --backend=llvm -O3`.
+Clang now resolves those dependencies when building `libguillotine.so`.
+
+## Historical toolchain
+
 Toolchain: `silk v0.1.0-dev.119+69cd26ea5991`, `x86_64-unknown-linux-gnu`, inside the Cloudflare
 Container that `scripts/cf_run.sh` starts. No internal compiler error occurred while building this
 project. Entries 1 and 2 are toolchain defects. Entries 3 to 5 are checker limits with a clean

@@ -8,19 +8,22 @@ Osaka, including every precompile from `0x01` to `0x11` and P256VERIFY at `0x100
 
 ## Verification
 
-All figures come from Cloudflare Containers (4 vCPU) through `scripts/cf_run.sh`. Nothing is
-compiled or tested on a developer machine.
+Run the commands below from a machine with an authenticated `cfbox` installation. All builds,
+tests, fixtures and benchmarks run in a 4-vCPU Cloudflare Container through `scripts/cf_run.sh`.
+It installs Silk `11720-b28c078ec86d` and checks the Linux x86-64 archive against the pinned
+SHA-256 from the [official release manifest](https://releases.silklang.org/releases.json).
+For a compiler-only check, run `NEED_DEPS=0 ./scripts/cf_run.sh 'silk -fsyntax-only src/main.silk'`.
 
 | Check | Result |
 | --- | --- |
-| `silk check`, `silk build --release` | no errors, no warnings |
-| `silk test --root src/tests.silk` | 24 / 24 |
+| `silk -fsyntax-only src/main.silk`, `silk build --backend=llvm -O3` | no errors, no warnings |
+| `silk test --backend=llvm -O2` | 24 / 24 |
 | EEST `tests@v21.0.3` state tests, adaptive tiers | **66,652 / 66,652** |
 | EEST, forced Tier 0 (`--tier 0`) | **66,652 / 66,652** |
 | EEST, forced Tier 1 (`--tier 1`) | **66,652 / 66,652** |
 | 45 cross-EVM workloads against Zig `guillotine-compare`, cold and warm | **90 / 90** identical `success`, `gas_used`, `output_hex` |
 
-The trace checks matched 90 profile outcomes against Zig and five complete opcode streams
+The previous toolchain’s trace checks matched 90 profile outcomes against Zig and five complete opcode streams
 against the C peer, including nested calls and reverts.
 
 The EEST runner fails on any state-root, log-hash or exception mismatch, on a fixture it cannot
@@ -28,14 +31,14 @@ parse, and on an empty selection. A negative control (warm `SLOAD` charged 101 g
 fails 1,619 cases, so a pass is evidence.
 
 ```sh
-./scripts/check.sh    # silk check, unit tests, release build
+./scripts/check.sh    # syntax check, unit tests, release build
 ./scripts/eest.sh     # all 66,652 cases in adaptive, Tier 0 and Tier 1 modes
 ./scripts/bench.sh    # 45 workloads, cold and warm, against the Zig reference runner
 ```
 
 ## Performance
 
-Two Cloudflare runs compared all 45 workloads against Zig and the previous Silk revision
+Before this compiler migration, two Cloudflare runs compared all 45 workloads against Zig and the previous Silk revision
 (`ce34d9a0`). Each row uses 15 samples. Values are geometric means of reference time divided
 by Silk time, so higher is faster.
 
@@ -89,7 +92,7 @@ paired timings and regressions.
 
 | Path | Contents |
 | --- | --- |
-| `src/u256.silk` | 256-bit word: four 64-bit limbs, one-limb fast paths, Knuth D division |
+| `src/word.silk` | 256-bit word: four 64-bit limbs, one-limb fast paths, Knuth D division |
 | `src/keccak.silk` | Keccak-256 |
 | `src/state.silk` | pooled bump arena, account table, flat slot tables, undo journal |
 | `src/analysis.silk` | per-fork opcode tables and the single-pass Tier 1 analyzer |
@@ -104,9 +107,10 @@ paired timings and regressions.
 
 The EVM itself is Silk: the interpreter, gas rules, state, journal, transaction rules, RLP, trie,
 Keccak-256, and the ECRECOVER address derivation and IDENTITY precompiles. C supplies the curve and
-hash libraries behind the other precompiles and the operating-system boundary. `build.silk`
-compiles and links both. `silk.toml` names the `evm_deps` archive, which `scripts/cf_run.sh` maps
-to `/opt/evm-deps` in the container.
+hash libraries behind the other precompiles and the operating-system boundary. `scripts/build.sh`
+uses Clang 19 to build the shared host library `build/libguillotine.so`. Both targets in
+`tasks.silk` link that library. Keep it in the build directory when running either executable. On an R2 cache miss, `scripts/deps.sh` and
+`scripts/fixtures.sh` fetch checksum-pinned sources inside the container.
 
 ## Benchmark runner
 
@@ -124,7 +128,7 @@ guillotine-silk-bench --workload <path.json> --engine guillotine-silk --mode <co
 
 `cold` builds a fresh world for every sample, so no schedule survives between samples. `warm`
 keeps the schedules of the reference run, as a node keeps analysed code between blocks.
-`silk build --release` produces one executable, `guillotine-silk`; `scripts/build.sh` publishes it
+`silk build --backend=llvm -O3` produces one executable, `guillotine-silk`; `scripts/build.sh` publishes it
 as `build/guillotine-silk-bench` and `build/guillotine-silk-eest`, and the arguments select the
 tool. `GUILLOTINE_SILK_TIER=0` or `1` forces a tier in the benchmark runner.
 
@@ -150,5 +154,4 @@ boundaries, cache keys, stack guards and remaining costs.
 - The executable targets Linux x86-64 in the project container. The host shim re-executes itself
   once to raise the stack limit to 1 GiB for 1,025-deep call chains.
 - The EEST runner parallelises with forked worker processes, not threads.
-- Profile-guided optimization and native CPU features are unavailable in the pinned toolchain;
-  see [SILK_BUGS.md](SILK_BUGS.md).
+- [SILK_BUGS.md](SILK_BUGS.md) records compiler limitations by toolchain version.

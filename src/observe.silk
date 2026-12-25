@@ -1,20 +1,15 @@
-//! One transaction per CLI process. Only the instrumented VM specialization
-//! references this state. Dispatch and logical opcode counts use separate
+//! One transaction per CLI process. Only an instrumented VM run accesses
+//! this state. Dispatch and logical opcode counts use separate
 //! replays so even a failed BEGIN guard has an exact opcode history.
 
-import silk.mem.pointer { Pointer }
-import silk.num.usize
-import silk.num.u64
-import silk.num.i64
-import silk.num.u32
 import base { Bytes, mr, rw, ww, r32, w32, manyOf, h_map, h_now_ns }
 import base
 import fmt { Out, newOut, put, putU64, putHex, putEscaped, flush }
-import u256 { U256 }
-import u256
+import word { U256 }
+import word
 
-unsafe extern "C" fn h_trace_open(path: [*]const u8) -> i32
-unsafe extern "C" fn h_trace_close(fd: i32) -> i32
+extern fn h_trace_open(path: *const u8) -> i32
+extern fn h_trace_close(fd: i32) -> i32
 
 struct Trace {
   fd: i32,
@@ -28,406 +23,409 @@ struct Trace {
   blocks: u64,
   compileNs: u64,
   proofs: u64,
-  pre: [u64; 257],
-  ops: [*]mut u64,
-  fused: [*]mut u64,
-  triples: [*]mut u64,
+  pre: [257]u64,
+  ops: *u64,
+  fused: *u64,
+  triples: *u64,
   recent: usize,
-  keys: [*]mut u32,
+  keys: *u32,
   used: usize,
 }
 
-fn current() -> *mut Trace { return Intrinsic.processSlot<Trace>() }
+static currentStorage: Trace
+fn current() -> *Trace { return &mut currentStorage }
 
-pub fn start(path: [*]const u8, profile: bool) -> bool {
-  let mut th = current()
-  let t = mr(&mut th)
-  t.fd = unsafe h_trace_open(path)
-  if t.fd < 0 { return false }
+pub fn start(path: *const u8, profile: bool) -> bool {
+  var th = current()
+  var t = mr(&mut th)
+  t.fd = unsafe { h_trace_open(path) }
+  if (t.fd < 0) { return false }
   t.buf = newOut()
   t.profile = profile
-  if profile {
-    t.ops = manyOf<u64>(unsafe base.h_alloc(256 * 8))
-    t.fused = manyOf<u64>(unsafe base.h_alloc(256 * 8))
+  if (profile) {
+    t.ops = manyOf<u64>(unsafe { base.h_alloc(256 * 8) })
+    t.fused = manyOf<u64>(unsafe { base.h_alloc(256 * 8) })
     // Sparse zero pages. Only materialize observed triples and rank those keys.
-    t.triples = manyOf<u64>(unsafe h_map(16777216 * 8))
-    t.keys = manyOf<u32>(unsafe h_map(16777216 * 4))
+    t.triples = manyOf<u64>(unsafe { h_map(16777216 * 8) })
+    t.keys = manyOf<u32>(unsafe { h_map(16777216 * 4) })
   }
   return true
 }
 
-pub fn rawPass() -> () {
-  let mut th = current()
-  let t = mr(&mut th)
+pub fn rawPass() -> void {
+  var th = current()
+  var t = mr(&mut th)
   t.raw = true
 }
 
-pub fn precompile(id: u32) -> () {
-  let mut th = current()
-  let t = mr(&mut th)
-  let i = u32.toUsize(id)
-  if t.profile && !t.raw { t.pre[i] = t.pre[i] + 1 }
+pub fn precompile(id: u32) -> void {
+  var th = current()
+  var t = mr(&mut th)
+  var i = @cast<usize>(id)
+  if (t.profile && !t.raw) { t.pre[i] = t.pre[i] + 1 }
 }
 
-pub fn proof() -> () {
-  let mut th = current()
-  let t = mr(&mut th)
-  if t.profile && !t.raw { t.proofs = t.proofs + 1 }
+pub fn proof() -> void {
+  var th = current()
+  var t = mr(&mut th)
+  if (t.profile && !t.raw) { t.proofs = t.proofs + 1 }
 }
 
-pub fn promote() -> () {
-  let mut th = current()
-  let t = mr(&mut th)
+pub fn promote() -> void {
+  var th = current()
+  var t = mr(&mut th)
   t.promotions = t.promotions + 1
 }
 
-pub fn compiled(started: u64, items: [*]const u64, first: usize, end: usize) -> () {
-  let elapsed = unsafe h_now_ns() - started
-  let mut th = current()
-  let t = mr(&mut th)
+pub fn compiled(started: u64, items: *const u64, first: usize, end: usize) -> void {
+  var elapsed = unsafe { h_now_ns() } - started
+  var th = current()
+  var t = mr(&mut th)
   t.compileNs = t.compileNs + elapsed
-  let mut i = first
-  while i < end {
-    let h = rw(items, i) & 65535
-    if h == 115 { t.blocks = t.blocks + 1 }
-    if h == 117 { i = i + 1 }
-    if h == 118 { i = i + 4 }
-    if h == 143 { i = i + 2 }
+  var i = first
+  while (i < end) {
+    var h = rw(items, i) & 65535
+    if (h == 115) { t.blocks = t.blocks + 1 }
+    if (h == 117) { i = i + 1 }
+    if (h == 118) { i = i + 4 }
+    if (h == 143) { i = i + 2 }
     i = i + 1
   }
 }
 
-pub fn dispatch(h: u64) -> () {
-  let mut th = current()
-  let t = mr(&mut th)
+pub fn dispatch(h: u64) -> void {
+  var th = current()
+  var t = mr(&mut th)
   t.dispatches = t.dispatches + 1
-  if (h >= 20 && h <= 95) || (h >= 119 && h <= 130) || (h >= 133 && h <= 143) || h == 145 || h == 146 {
-    let i: usize = if h == 143 { 80 } else { u64.toUsize(h) }
+  if ((h >= 20 && h <= 95) || (h >= 119 && h <= 130) || (h >= 133 && h <= 143) || h == 145 || h == 146) {
+    var i: usize = ((h == 143) ? 80 : @cast<usize>(h))
     ww(t.fused, i, rw(t.fused, i) + 1)
   }
 }
 
-fn field(o: &mut Out, name: &[u8], value: u64) -> () {
-  put(&mut o, b",\"")
-  put(&mut o, name)
-  put(&mut o, b"\":")
-  putU64(&mut o, value)
+fn field(o: &mut Out, name: []const u8, value: u64) -> void {
+  put(o, ",\"")
+  put(o, name)
+  put(o, "\":")
+  putU64(o, value)
 }
 
-fn stackWord(o: &mut Out, v: U256) -> () {
-  let buf = base.pad()
-  u256.store32(buf, v)
-  let skip = u64.toUsize(u256.clz(v) / 4)
-  put(&mut o, b"\"0x")
-  if skip == 64 {
-    put(&mut o, b"0")
+fn stackWord(o: &mut Out, v: U256) -> void {
+  var buf = base.pad()
+  word.store32(buf, v)
+  var skip = @cast<usize>(word.clz(v) / 4)
+  put(o, "\"0x")
+  if (skip == 64) {
+    put(o, "0")
   } else {
-    let at = o.n
-    putHex(&mut o, Bytes { p: base.off(buf, skip / 2), n: 32 - skip / 2 })
-    if skip % 2 != 0 {
-      unsafe base.h_move(base.offm(o.p, at), base.off(o.p, at + 1), o.n - at - 1)
+    var at = o.n
+    putHex(o, Bytes { .p = base.off(buf, skip / 2), .n = 32 - skip / 2 })
+    if (skip % 2 != 0) {
+      unsafe { base.h_move(base.offm(o.p, at), base.off(o.p, at + 1), o.n - at - 1) }
       o.n = o.n - 1
     }
   }
-  put(&mut o, b"\"")
+  put(o, "\"")
 }
 
-pub fn step(pc: usize, op: u64, gas: i64, cost: u64, depth: usize, stack: [*]mut U256, n: usize, mem: usize, refund: i64) -> () {
-  let mut th = current()
-  let t = mr(&mut th)
-  if t.profile {
-    if !t.raw {
+fn opcode(o: &mut Out, id: usize) -> void
+
+pub fn step(pc: usize, op: u64, gas: i64, cost: u64, depth: usize, stack: *U256, n: usize, mem: usize, refund: i64) -> void {
+  var th = current()
+  var t = mr(&mut th)
+  if (t.profile) {
+    if (!t.raw) {
       t.dispatches = t.dispatches + 1
       t.tier0 = t.tier0 + 1
-      return ()
+      return
     }
-    let id = u64.toUsize(op)
+    var id = @cast<usize>(op)
     ww(t.ops, id, rw(t.ops, id) + 1)
-    let key = (t.recent * 256 + id) & 0xffffff
+    var key = (t.recent * 256 + id) & 0xffffff
     t.recent = key
-    if t.total >= 2 {
-      let count = rw(t.triples, key)
-      if count == 0 {
-        w32(t.keys, t.used, usize.toU32(key))
+    if (t.total >= 2) {
+      var count = rw(t.triples, key)
+      if (count == 0) {
+        w32(t.keys, t.used, @cast<u32>(key))
         t.used = t.used + 1
       }
       ww(t.triples, key, count + 1)
     }
   } else {
-    let o = &mut t.buf
-    put(&mut o, b"{\"step\":")
-    putU64(&mut o, t.total)
-    field(&mut o, b"pc", usize.toU64(pc))
-    field(&mut o, b"op", op)
-    put(&mut o, b",\"opName\":\"")
-    opcode(&mut o, u64.toUsize(op))
-    put(&mut o, b"\"")
-    field(&mut o, b"gas", i64.toU64(gas))
-    field(&mut o, b"gasCost", cost)
-    field(&mut o, b"depth", usize.toU64(depth + 1))
-    put(&mut o, b",\"stack\":[")
-    let mut i: usize = 0
-    while i < n {
-      if i != 0 { put(&mut o, b",") }
-      unsafe { stackWord(&mut o, Pointer.read(Pointer.atMut(stack, i))) }
+    var o = &mut t.buf
+    put(o, "{\"step\":")
+    putU64(o, t.total)
+    field(o, "pc", @cast<u64>(pc))
+    field(o, "op", op)
+    put(o, ",\"opName\":\"")
+    opcode(o, @cast<usize>(op))
+    put(o, "\"")
+    field(o, "gas", @cast<u64>(gas))
+    field(o, "gasCost", cost)
+    field(o, "depth", @cast<u64>(depth + 1))
+    put(o, ",\"stack\":[")
+    var i: usize = 0
+    while (i < n) {
+      if (i != 0) { put(o, ",") }
+      unsafe { stackWord(o, *(stack + i)) }
       i = i + 1
     }
-    put(&mut o, b"]")
-    field(&mut o, b"memSize", usize.toU64(mem))
-    field(&mut o, b"refund", i64.toU64(refund))
-    put(&mut o, b",\"tier\":0}\n")
-    if o.n >= 65536 { flush(&mut o, t.fd) }
+    put(o, "]")
+    field(o, "memSize", @cast<u64>(mem))
+    field(o, "refund", @cast<u64>(refund))
+    put(o, ",\"tier\":0}\n")
+    if (o.n >= 65536) { flush(o, t.fd) }
   }
   t.total = t.total + 1
 }
 
-fn opcode(o: &mut Out, id: usize) -> () {
+fn opcode(o: &mut Out, id: usize) -> void {
   match id {
-    0x0 => { put(&mut o, b"STOP") }
-    0x1 => { put(&mut o, b"ADD") }
-    0x2 => { put(&mut o, b"MUL") }
-    0x3 => { put(&mut o, b"SUB") }
-    0x4 => { put(&mut o, b"DIV") }
-    0x5 => { put(&mut o, b"SDIV") }
-    0x6 => { put(&mut o, b"MOD") }
-    0x7 => { put(&mut o, b"SMOD") }
-    0x8 => { put(&mut o, b"ADDMOD") }
-    0x9 => { put(&mut o, b"MULMOD") }
-    0xa => { put(&mut o, b"EXP") }
-    0xb => { put(&mut o, b"SIGNEXTEND") }
-    0x10 => { put(&mut o, b"LT") }
-    0x11 => { put(&mut o, b"GT") }
-    0x12 => { put(&mut o, b"SLT") }
-    0x13 => { put(&mut o, b"SGT") }
-    0x14 => { put(&mut o, b"EQ") }
-    0x15 => { put(&mut o, b"ISZERO") }
-    0x16 => { put(&mut o, b"AND") }
-    0x17 => { put(&mut o, b"OR") }
-    0x18 => { put(&mut o, b"XOR") }
-    0x19 => { put(&mut o, b"NOT") }
-    0x1a => { put(&mut o, b"BYTE") }
-    0x1b => { put(&mut o, b"SHL") }
-    0x1c => { put(&mut o, b"SHR") }
-    0x1d => { put(&mut o, b"SAR") }
-    0x1e => { put(&mut o, b"CLZ") }
-    0x20 => { put(&mut o, b"KECCAK256") }
-    0x30 => { put(&mut o, b"ADDRESS") }
-    0x31 => { put(&mut o, b"BALANCE") }
-    0x32 => { put(&mut o, b"ORIGIN") }
-    0x33 => { put(&mut o, b"CALLER") }
-    0x34 => { put(&mut o, b"CALLVALUE") }
-    0x35 => { put(&mut o, b"CALLDATALOAD") }
-    0x36 => { put(&mut o, b"CALLDATASIZE") }
-    0x37 => { put(&mut o, b"CALLDATACOPY") }
-    0x38 => { put(&mut o, b"CODESIZE") }
-    0x39 => { put(&mut o, b"CODECOPY") }
-    0x3a => { put(&mut o, b"GASPRICE") }
-    0x3b => { put(&mut o, b"EXTCODESIZE") }
-    0x3c => { put(&mut o, b"EXTCODECOPY") }
-    0x3d => { put(&mut o, b"RETURNDATASIZE") }
-    0x3e => { put(&mut o, b"RETURNDATACOPY") }
-    0x3f => { put(&mut o, b"EXTCODEHASH") }
-    0x40 => { put(&mut o, b"BLOCKHASH") }
-    0x41 => { put(&mut o, b"COINBASE") }
-    0x42 => { put(&mut o, b"TIMESTAMP") }
-    0x43 => { put(&mut o, b"NUMBER") }
-    0x44 => { put(&mut o, b"PREVRANDAO") }
-    0x45 => { put(&mut o, b"GASLIMIT") }
-    0x46 => { put(&mut o, b"CHAINID") }
-    0x47 => { put(&mut o, b"SELFBALANCE") }
-    0x48 => { put(&mut o, b"BASEFEE") }
-    0x49 => { put(&mut o, b"BLOBHASH") }
-    0x4a => { put(&mut o, b"BLOBBASEFEE") }
-    0x50 => { put(&mut o, b"POP") }
-    0x51 => { put(&mut o, b"MLOAD") }
-    0x52 => { put(&mut o, b"MSTORE") }
-    0x53 => { put(&mut o, b"MSTORE8") }
-    0x54 => { put(&mut o, b"SLOAD") }
-    0x55 => { put(&mut o, b"SSTORE") }
-    0x56 => { put(&mut o, b"JUMP") }
-    0x57 => { put(&mut o, b"JUMPI") }
-    0x58 => { put(&mut o, b"PC") }
-    0x59 => { put(&mut o, b"MSIZE") }
-    0x5a => { put(&mut o, b"GAS") }
-    0x5b => { put(&mut o, b"JUMPDEST") }
-    0x5c => { put(&mut o, b"TLOAD") }
-    0x5d => { put(&mut o, b"TSTORE") }
-    0x5e => { put(&mut o, b"MCOPY") }
-    0xf0 => { put(&mut o, b"CREATE") }
-    0xf1 => { put(&mut o, b"CALL") }
-    0xf2 => { put(&mut o, b"CALLCODE") }
-    0xf3 => { put(&mut o, b"RETURN") }
-    0xf4 => { put(&mut o, b"DELEGATECALL") }
-    0xf5 => { put(&mut o, b"CREATE2") }
-    0xfa => { put(&mut o, b"STATICCALL") }
-    0xfd => { put(&mut o, b"REVERT") }
-    0xfe => { put(&mut o, b"INVALID") }
-    0xff => { put(&mut o, b"SELFDESTRUCT") }
-    0x5f..=0x7f => {
-      put(&mut o, b"PUSH")
-      putU64(&mut o, usize.toU64(id - 95))
-    }
-    0x80..=0x8f => {
-      put(&mut o, b"DUP")
-      putU64(&mut o, usize.toU64(id - 127))
-    }
-    0x90..=0x9f => {
-      put(&mut o, b"SWAP")
-      putU64(&mut o, usize.toU64(id - 143))
-    }
-    0xa0..=0xa4 => {
-      put(&mut o, b"LOG")
-      putU64(&mut o, usize.toU64(id - 160))
-    }
-    _ => { put(&mut o, b"INVALID") }
+    0x0 => { put(o, "STOP") },
+    0x1 => { put(o, "ADD") },
+    0x2 => { put(o, "MUL") },
+    0x3 => { put(o, "SUB") },
+    0x4 => { put(o, "DIV") },
+    0x5 => { put(o, "SDIV") },
+    0x6 => { put(o, "MOD") },
+    0x7 => { put(o, "SMOD") },
+    0x8 => { put(o, "ADDMOD") },
+    0x9 => { put(o, "MULMOD") },
+    0xa => { put(o, "EXP") },
+    0xb => { put(o, "SIGNEXTEND") },
+    0x10 => { put(o, "LT") },
+    0x11 => { put(o, "GT") },
+    0x12 => { put(o, "SLT") },
+    0x13 => { put(o, "SGT") },
+    0x14 => { put(o, "EQ") },
+    0x15 => { put(o, "ISZERO") },
+    0x16 => { put(o, "AND") },
+    0x17 => { put(o, "OR") },
+    0x18 => { put(o, "XOR") },
+    0x19 => { put(o, "NOT") },
+    0x1a => { put(o, "BYTE") },
+    0x1b => { put(o, "SHL") },
+    0x1c => { put(o, "SHR") },
+    0x1d => { put(o, "SAR") },
+    0x1e => { put(o, "CLZ") },
+    0x20 => { put(o, "KECCAK256") },
+    0x30 => { put(o, "ADDRESS") },
+    0x31 => { put(o, "BALANCE") },
+    0x32 => { put(o, "ORIGIN") },
+    0x33 => { put(o, "CALLER") },
+    0x34 => { put(o, "CALLVALUE") },
+    0x35 => { put(o, "CALLDATALOAD") },
+    0x36 => { put(o, "CALLDATASIZE") },
+    0x37 => { put(o, "CALLDATACOPY") },
+    0x38 => { put(o, "CODESIZE") },
+    0x39 => { put(o, "CODECOPY") },
+    0x3a => { put(o, "GASPRICE") },
+    0x3b => { put(o, "EXTCODESIZE") },
+    0x3c => { put(o, "EXTCODECOPY") },
+    0x3d => { put(o, "RETURNDATASIZE") },
+    0x3e => { put(o, "RETURNDATACOPY") },
+    0x3f => { put(o, "EXTCODEHASH") },
+    0x40 => { put(o, "BLOCKHASH") },
+    0x41 => { put(o, "COINBASE") },
+    0x42 => { put(o, "TIMESTAMP") },
+    0x43 => { put(o, "NUMBER") },
+    0x44 => { put(o, "PREVRANDAO") },
+    0x45 => { put(o, "GASLIMIT") },
+    0x46 => { put(o, "CHAINID") },
+    0x47 => { put(o, "SELFBALANCE") },
+    0x48 => { put(o, "BASEFEE") },
+    0x49 => { put(o, "BLOBHASH") },
+    0x4a => { put(o, "BLOBBASEFEE") },
+    0x50 => { put(o, "POP") },
+    0x51 => { put(o, "MLOAD") },
+    0x52 => { put(o, "MSTORE") },
+    0x53 => { put(o, "MSTORE8") },
+    0x54 => { put(o, "SLOAD") },
+    0x55 => { put(o, "SSTORE") },
+    0x56 => { put(o, "JUMP") },
+    0x57 => { put(o, "JUMPI") },
+    0x58 => { put(o, "PC") },
+    0x59 => { put(o, "MSIZE") },
+    0x5a => { put(o, "GAS") },
+    0x5b => { put(o, "JUMPDEST") },
+    0x5c => { put(o, "TLOAD") },
+    0x5d => { put(o, "TSTORE") },
+    0x5e => { put(o, "MCOPY") },
+    0xf0 => { put(o, "CREATE") },
+    0xf1 => { put(o, "CALL") },
+    0xf2 => { put(o, "CALLCODE") },
+    0xf3 => { put(o, "RETURN") },
+    0xf4 => { put(o, "DELEGATECALL") },
+    0xf5 => { put(o, "CREATE2") },
+    0xfa => { put(o, "STATICCALL") },
+    0xfd => { put(o, "REVERT") },
+    0xfe => { put(o, "INVALID") },
+    0xff => { put(o, "SELFDESTRUCT") },
+    0x5f | 0x60 | 0x61 | 0x62 | 0x63 | 0x64 | 0x65 | 0x66 | 0x67 | 0x68 | 0x69 | 0x6a | 0x6b | 0x6c | 0x6d | 0x6e | 0x6f | 0x70 | 0x71 | 0x72 | 0x73 | 0x74 | 0x75 | 0x76 | 0x77 | 0x78 | 0x79 | 0x7a | 0x7b | 0x7c | 0x7d | 0x7e | 0x7f => {
+      put(o, "PUSH")
+      putU64(o, @cast<u64>(id - 95))
+    },
+    0x80 | 0x81 | 0x82 | 0x83 | 0x84 | 0x85 | 0x86 | 0x87 | 0x88 | 0x89 | 0x8a | 0x8b | 0x8c | 0x8d | 0x8e | 0x8f => {
+      put(o, "DUP")
+      putU64(o, @cast<u64>(id - 127))
+    },
+    0x90 | 0x91 | 0x92 | 0x93 | 0x94 | 0x95 | 0x96 | 0x97 | 0x98 | 0x99 | 0x9a | 0x9b | 0x9c | 0x9d | 0x9e | 0x9f => {
+      put(o, "SWAP")
+      putU64(o, @cast<u64>(id - 143))
+    },
+    0xa0 | 0xa1 | 0xa2 | 0xa3 | 0xa4 => {
+      put(o, "LOG")
+      putU64(o, @cast<u64>(id - 160))
+    },
+    _ => { put(o, "INVALID") },
   }
 }
 
-fn fusion(o: &mut Out, id: usize) -> () {
-  if id <= 95 {
-    let ops: [usize; 19] = [1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 22, 23, 24, 26, 27, 28, 29]
+fn fusion(o: &mut Out, id: usize) -> void {
+  if (id <= 95) {
+    var ops: [19]usize = {1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 22, 23, 24, 26, 27, 28, 29}
     match (id - 20) / 19 {
-      0 => { put(&mut o, b"PUSH_") }
-      1 => { put(&mut o, b"DUP_") }
-      2 => { put(&mut o, b"SWAP_") }
-      _ => { put(&mut o, b"PUSH_SWAP1_") }
+      0 => { put(o, "PUSH_") },
+      1 => { put(o, "DUP_") },
+      2 => { put(o, "SWAP_") },
+      _ => { put(o, "PUSH_SWAP1_") },
     }
-    opcode(&mut o, ops[(id - 20) % 19])
-    return ()
+    opcode(o, ops[(id - 20) % 19])
+    return
   }
   match id {
-    119 => { put(&mut o, b"POP_RUN") }
-    120 => { put(&mut o, b"PUSH_JUMP") }
-    121 => { put(&mut o, b"PUSH_JUMPI") }
-    122 => { put(&mut o, b"ISZERO_PUSH_JUMPI") }
-    123 => { put(&mut o, b"LT_PUSH_JUMPI") }
-    124 => { put(&mut o, b"GT_PUSH_JUMPI") }
-    125 => { put(&mut o, b"EQ_PUSH_JUMPI") }
-    126 => { put(&mut o, b"AND_MASK160") }
-    127 => { put(&mut o, b"DUP2_MSTORE") }
-    128 => { put(&mut o, b"PUSH_MLOAD") }
-    129 => { put(&mut o, b"PUSH_MSTORE") }
-    130 => { put(&mut o, b"SWAP_POP") }
-    133 => { put(&mut o, b"DUP_ISZERO_PUSH_JUMPI") }
-    134 => { put(&mut o, b"DUP_DUP") }
-    135 => { put(&mut o, b"SWAP_SWAP") }
-    136 => { put(&mut o, b"MLOAD_PUSH_SAR") }
-    137 => { put(&mut o, b"DUP_ADD_MLOAD") }
-    138 => { put(&mut o, b"DUP1_SWAP2_MUL") }
-    139 => { put(&mut o, b"DUP1_SWAP2_ADD") }
-    140 => { put(&mut o, b"DUP_DUP_LT_PUSH_JUMPI") }
-    141 => { put(&mut o, b"DUP_DUP_GT_PUSH_JUMPI") }
-    142 => { put(&mut o, b"DUP_DUP_EQ_PUSH_JUMPI") }
-    145 => { put(&mut o, b"DUP2_DUP2_ADD_SWAP2_POP_SWAP1") }
-    146 => { put(&mut o, b"SWAP_PUSH_SWAP1_SUB_SWAP") }
-    _ => { base.fatal(b"unknown fusion") }
+    119 => { put(o, "POP_RUN") },
+    120 => { put(o, "PUSH_JUMP") },
+    121 => { put(o, "PUSH_JUMPI") },
+    122 => { put(o, "ISZERO_PUSH_JUMPI") },
+    123 => { put(o, "LT_PUSH_JUMPI") },
+    124 => { put(o, "GT_PUSH_JUMPI") },
+    125 => { put(o, "EQ_PUSH_JUMPI") },
+    126 => { put(o, "AND_MASK160") },
+    127 => { put(o, "DUP2_MSTORE") },
+    128 => { put(o, "PUSH_MLOAD") },
+    129 => { put(o, "PUSH_MSTORE") },
+    130 => { put(o, "SWAP_POP") },
+    133 => { put(o, "DUP_ISZERO_PUSH_JUMPI") },
+    134 => { put(o, "DUP_DUP") },
+    135 => { put(o, "SWAP_SWAP") },
+    136 => { put(o, "MLOAD_PUSH_SAR") },
+    137 => { put(o, "DUP_ADD_MLOAD") },
+    138 => { put(o, "DUP1_SWAP2_MUL") },
+    139 => { put(o, "DUP1_SWAP2_ADD") },
+    140 => { put(o, "DUP_DUP_LT_PUSH_JUMPI") },
+    141 => { put(o, "DUP_DUP_GT_PUSH_JUMPI") },
+    142 => { put(o, "DUP_DUP_EQ_PUSH_JUMPI") },
+    145 => { put(o, "DUP2_DUP2_ADD_SWAP2_POP_SWAP1") },
+    146 => { put(o, "SWAP_PUSH_SWAP1_SUB_SWAP") },
+    _ => { base.fatal("unknown fusion") },
   }
 }
 
 /// Stable top twenty, iterating only occupied bins for the 24-bit histogram.
-fn rank(o: &mut Out, counts: [*]const u64, keys: [*]const u32, n: usize, kind: usize) -> () {
-  let mut top: [usize; 20] = [0; 20]
-  let mut used: usize = 0
-  let mut i: usize = 0
-  while i < n {
-    let id = if kind == 2 { u32.toUsize(r32(keys, i)) } else { i }
+fn rank(o: &mut Out, counts: *const u64, keys: *const u32, n: usize, kind: usize) -> void {
+  var top: [20]usize = {}
+  var used: usize = 0
+  var i: usize = 0
+  while (i < n) {
+    var id = ((kind == 2) ? @cast<usize>(r32(keys, i)) : i)
     i = i + 1
-    let value = rw(counts, id)
-    if value == 0 { continue }
-    let mut j = used
-    while j > 0 && rw(counts, top[j - 1]) < value {
-      if j < 20 { top[j] = top[j - 1] }
+    var value = rw(counts, id)
+    if (value == 0) { continue }
+    var j = used
+    while (j > 0 && rw(counts, top[j - 1]) < value) {
+      if (j < 20) { top[j] = top[j - 1] }
       j = j - 1
     }
-    if j < 20 { top[j] = id }
-    if used < 20 { used = used + 1 }
+    if (j < 20) { top[j] = id }
+    if (used < 20) { used = used + 1 }
   }
-  put(&mut o, b"[")
+  put(o, "[")
   i = 0
-  while i < used {
-    if i != 0 { put(&mut o, b",") }
-    put(&mut o, b"[\"")
-    let id = top[i]
-    if kind == 0 {
-      opcode(&mut o, id)
-    } else if kind == 1 {
-      fusion(&mut o, id)
+  while (i < used) {
+    if (i != 0) { put(o, ",") }
+    put(o, "[\"")
+    var id = top[i]
+    if (kind == 0) {
+      opcode(o, id)
+    } else if (kind == 1) {
+      fusion(o, id)
     } else {
-      opcode(&mut o, id / 65536)
-      put(&mut o, b",")
-      opcode(&mut o, id / 256 % 256)
-      put(&mut o, b",")
-      opcode(&mut o, id % 256)
+      opcode(o, id / 65536)
+      put(o, ",")
+      opcode(o, id / 256 % 256)
+      put(o, ",")
+      opcode(o, id % 256)
     }
-    put(&mut o, b"\",")
-    putU64(&mut o, rw(counts, id))
-    put(&mut o, b"]")
+    put(o, "\",")
+    putU64(o, rw(counts, id))
+    put(o, "]")
     i = i + 1
   }
-  put(&mut o, b"]")
+  put(o, "]")
 }
 
 pub fn finish(name: Bytes, cold: bool, success: bool, gas: u64, output: Bytes, wall: u64) -> i32 {
-  let mut th = current()
-  let t = mr(&mut th)
-  let o = &mut t.buf
-  if t.profile {
-    put(&mut o, b"{\"schema_version\":1,\"mode\":")
-    if cold { put(&mut o, b"\"cold\"") } else { put(&mut o, b"\"warm\"") }
+  var th = current()
+  var t = mr(&mut th)
+  var o = &mut t.buf
+  if (t.profile) {
+    put(o, "{\"schema_version\":1,\"mode\":")
+    if (cold) { put(o, "\"cold\"") } else { put(o, "\"warm\"") }
   } else {
-    put(&mut o, b"{\"summary\":true")
+    put(o, "{\"summary\":true")
   }
-  put(&mut o, b",\"engine\":\"guillotine-silk\",\"workload\":\"")
-  putEscaped(&mut o, name)
-  put(&mut o, b"\",\"success\":")
-  if success { put(&mut o, b"true") } else { put(&mut o, b"false") }
-  field(&mut o, b"gas_used", gas)
-  put(&mut o, b",\"output_hex\":\"0x")
-  putHex(&mut o, output)
-  put(&mut o, b"\"")
-  if !t.profile {
-    field(&mut o, b"steps", t.total)
+  put(o, ",\"engine\":\"guillotine-silk\",\"workload\":\"")
+  putEscaped(o, name)
+  put(o, "\",\"success\":")
+  if (success) { put(o, "true") } else { put(o, "false") }
+  field(o, "gas_used", gas)
+  put(o, ",\"output_hex\":\"0x")
+  putHex(o, output)
+  put(o, "\"")
+  if (!t.profile) {
+    field(o, "steps", t.total)
   } else {
-    field(&mut o, b"wall_ns", wall)
-    field(&mut o, b"total_evm_ops", t.total)
-    field(&mut o, b"total_dispatches", t.dispatches)
-    field(&mut o, b"tier0_ops", t.tier0)
-    field(&mut o, b"tier1_ops", t.total - t.tier0)
-    field(&mut o, b"tier_promotions", t.promotions)
-    field(&mut o, b"blocks_compiled", t.blocks)
-    field(&mut o, b"compile_ns", t.compileNs)
-    field(&mut o, b"jumpdest_proofs", t.proofs)
-    let ops = t.ops
-    field(&mut o, b"sload_count", rw(ops, 84))
-    field(&mut o, b"sstore_count", rw(ops, 85))
-    field(&mut o, b"tload_count", rw(ops, 92))
-    field(&mut o, b"tstore_count", rw(ops, 93))
-    field(&mut o, b"keccak_count", rw(ops, 32))
-    field(&mut o, b"call_count", rw(ops, 241) + rw(ops, 242) + rw(ops, 244) + rw(ops, 250))
-    field(&mut o, b"create_count", rw(ops, 240) + rw(ops, 245))
-    field(&mut o, b"log_count", rw(ops, 160) + rw(ops, 161) + rw(ops, 162) + rw(ops, 163) + rw(ops, 164))
-    put(&mut o, b",\"precompile_calls\":{")
-    let mut id: usize = 1
-    while id <= 17 {
-      if id > 1 { put(&mut o, b",") }
-      put(&mut o, b"\"0x")
-      let p = base.pad()
-      base.wb(p, 0, usize.toU8(id))
-      putHex(&mut o, Bytes { p: p, n: 1 })
-      put(&mut o, b"\":")
-      putU64(&mut o, t.pre[id])
+    field(o, "wall_ns", wall)
+    field(o, "total_evm_ops", t.total)
+    field(o, "total_dispatches", t.dispatches)
+    field(o, "tier0_ops", t.tier0)
+    field(o, "tier1_ops", t.total - t.tier0)
+    field(o, "tier_promotions", t.promotions)
+    field(o, "blocks_compiled", t.blocks)
+    field(o, "compile_ns", t.compileNs)
+    field(o, "jumpdest_proofs", t.proofs)
+    var ops = t.ops
+    field(o, "sload_count", rw(ops, 84))
+    field(o, "sstore_count", rw(ops, 85))
+    field(o, "tload_count", rw(ops, 92))
+    field(o, "tstore_count", rw(ops, 93))
+    field(o, "keccak_count", rw(ops, 32))
+    field(o, "call_count", rw(ops, 241) + rw(ops, 242) + rw(ops, 244) + rw(ops, 250))
+    field(o, "create_count", rw(ops, 240) + rw(ops, 245))
+    field(o, "log_count", rw(ops, 160) + rw(ops, 161) + rw(ops, 162) + rw(ops, 163) + rw(ops, 164))
+    put(o, ",\"precompile_calls\":{")
+    var id: usize = 1
+    while (id <= 17) {
+      if (id > 1) { put(o, ",") }
+      put(o, "\"0x")
+      var p = base.pad()
+      base.wb(p, 0, @cast<u8>(id))
+      putHex(o, Bytes { .p = p, .n = 1 })
+      put(o, "\":")
+      putU64(o, t.pre[id])
       id = id + 1
     }
-    field(&mut o, b"0x100", t.pre[256])
-    put(&mut o, b"},\"top_opcodes\":")
-    rank(&mut o, ops, t.keys, 256, 0)
-    put(&mut o, b",\"top_fusions\":")
-    rank(&mut o, t.fused, t.keys, 256, 1)
-    put(&mut o, b",\"top_trigrams\":")
-    rank(&mut o, t.triples, t.keys, t.used, 2)
+    field(o, "0x100", t.pre[256])
+    put(o, "},\"top_opcodes\":")
+    rank(o, ops, t.keys, 256, 0)
+    put(o, ",\"top_fusions\":")
+    rank(o, t.fused, t.keys, 256, 1)
+    put(o, ",\"top_trigrams\":")
+    rank(o, t.triples, t.keys, t.used, 2)
   }
-  put(&mut o, b"}\n")
-  flush(&mut o, t.fd)
-  if unsafe h_trace_close(t.fd) != 0 { return 1 }
+  put(o, "}\n")
+  flush(o, t.fd)
+  if (unsafe { h_trace_close(t.fd) } != 0) { return 1 }
   return 0
 }

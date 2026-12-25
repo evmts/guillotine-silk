@@ -12,15 +12,15 @@ import eest { eestMain }
 pub fn main() -> i32 {
   initTables()
   initScratch()
-  let argc = unsafe h_argc()
-  let mut i: i32 = 1
-  while i < argc {
-    let arg = unsafe h_argv(i)
-    if cstrEq(arg, b"--workload") { return benchMain() }
-    if cstrEq(arg, b"--dir") { return eestMain() }
+  var argc = unsafe { h_argc() }
+  var i: i32 = 1
+  while (i < argc) {
+    var arg = unsafe { h_argv(i) }
+    if (cstrEq(arg, "--workload")) { return benchMain() }
+    if (cstrEq(arg, "--dir")) { return eestMain() }
     i = i + 1
   }
-  err(b"usage: guillotine-silk --workload <path.json> --engine guillotine-silk --mode <cold|warm> [--warmup N] [--min-samples N] [--max-samples N] [--target-ms N] [--trace path|- | --trace-profile path|-]\n")
-  err(b"       guillotine-silk --dir <state_tests> [--threads N] [--filter text] [--tier adaptive|0|1]\n")
+  err("usage: guillotine-silk --workload <path.json> --engine guillotine-silk --mode <cold|warm> [--warmup N] [--min-samples N] [--max-samples N] [--target-ms N] [--trace path|- | --trace-profile path|-]\n")
+  err("       guillotine-silk --dir <state_tests> [--threads N] [--filter text] [--tier adaptive|0|1]\n")
   return 2
 }
