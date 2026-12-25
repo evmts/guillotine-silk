@@ -19,7 +19,8 @@ import state { World, Account, Schedule, account, slot, saveWord, saveU256, save
 import state
 import observe
 import analysis
-import analysis { opTable, info, immediate, compile, MAX_SCHEDULED }
+import analysis { opTable, info, immediate, MAX_SCHEDULED }
+import codecache
 
 /// One call frame.
 pub struct Frame {
@@ -376,6 +377,23 @@ pub fn invokeMode(observed: bool, w: &mut World, f: &mut Frame, target: U256, op
   return r
 }
 
+/// Allocates a schedule's tables on first use, in the code cache if it has room.
+fn tables(w: &mut World, f: &mut Frame, s0: *Schedule) -> *Schedule {
+  var sh = s0
+  var s = mr(&mut sh)
+  if (s.count != 0) { return s0 }
+  if (w.cache != 0 && f.owner != 0) {
+    var oh = nn(f.owner)
+    var cached = codecache.admit(w, mr(&mut oh), s)
+    if (cached != 0) {
+      f.sched = cached
+      return nn(cached)
+    }
+  }
+  analysis.materialize(&mut w.arena, s, f.codeLen)
+  return s0
+}
+
 /// Allocate the schedule on the first JUMPDEST or hot entry. A recursive call
 /// can publish a schedule while its caller is still interpreting bytecode.
 fn schedule(observed: bool, w: &mut World, f: &mut Frame) -> *Schedule {
@@ -393,7 +411,14 @@ fn schedule(observed: bool, w: &mut World, f: &mut Frame) -> *Schedule {
   }
   var started: u64 = 0
   if (observed) { started = unsafe { h_now_ns() } }
-  var made = ((w.tier == state.TIER_FORCE1) ? compile(&mut w.arena, f.code, f.codeLen, w.fork) : analysis.reserve(&mut w.arena, w.fork))
+  var made = analysis.reserve(&mut w.arena, w.fork)
+  if (w.tier == state.TIER_FORCE1) {
+    made = tables(w, f, made)
+    var th = made
+    var t = mr(&mut th)
+    // A cached schedule may be compiled already.
+    if (t.count == 3) { _ = analysis.region(t, f.code, f.codeLen, 0, true) }
+  }
   if (observed) {
     var sh = made
     var s = mr(&mut sh)
@@ -439,7 +464,8 @@ fn visit(observed: bool, w: &mut World, f: &mut Frame, pc: usize) -> usize {
       }
       i = i + 1
     }
-    analysis.materialize(&mut w.arena, s, f.codeLen)
+    _ = tables(w, f, sh)
+    return visit(observed, w, f, pc)
   }
   var seen = r32(s.map, pc)
   if (seen >= 3) { return @cast<usize>(seen) }
@@ -1356,6 +1382,10 @@ pub fn execute(observed: bool, w: &mut World, f: &mut Frame) -> CallResult {
     if (f.owner != 0) {
       var oh = nn(f.owner)
       var o = mr(&mut oh)
+      // New code has no hash yet. It pays for one only if it gets hot.
+      if (w.cache != 0 && o.heat == 0 && o.schedule == 0 && (o.flags & state.CREATED) == 0) {
+        codecache.recall(w, o)
+      }
       if (o.heat < 3) { o.heat = o.heat + 1 }
       ready = ready || o.schedule != 0 || o.heat >= 3
     }
@@ -1365,11 +1395,14 @@ pub fn execute(observed: bool, w: &mut World, f: &mut Frame) -> CallResult {
       if (s.entry == 0 && rb(f.code, 0) != 0x5b && f.owner != 0) {
         var oh = nn(f.owner)
         if (mr(&mut oh).heat >= 3) {
-          analysis.materialize(&mut w.arena, s, n)
-          _ = compileRegion(observed, s, f.code, n, 0)
+          var th = tables(w, f, sh)
+          var t = mr(&mut th)
+          // Already compiled by another account? A second copy could overrun the items.
+          if (t.entry == 0) { _ = compileRegion(observed, t, f.code, n, 0) }
         }
       }
-      f.resume = s.entry
+      var ph = nn(f.sched)
+      f.resume = mr(&mut ph).entry
       hot = f.resume != 0
     }
   }

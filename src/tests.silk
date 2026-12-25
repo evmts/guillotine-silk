@@ -5,7 +5,8 @@ import base
 import word { U256 }
 import word
 import keccak { keccak, emptyHash }
-import state { newWorld, freeWorld, account, slot }
+import codecache
+import state { CodeCache, World, newWorld, freeWorld, account, slot }
 import state
 import analysis { initTables }
 import trie { stateRoot }
@@ -358,4 +359,100 @@ test "sparseVisitsPromoteAndRespectFork" {
   legacy.gas = 100
   if (invoke(w, &mut legacy, addr, 0xf1).status != 0) { base.fatal("cached PUSH0 before Shanghai") }
   freeWorld(world)
+}
+
+/// Returns the word that `code` outputs, or 0.
+fn callAt(w: &mut World, addr: u64, code: []const u8) -> u64 {
+  var ah = account(w, word.from64(addr))
+  var a = mr(&mut ah)
+  a.code = ptrOf(code)
+  a.codeLen = code.len
+  var f = newFrame(account(w, word.from64(addr)))
+  f.gas = 1000000
+  var r = invoke(w, &mut f, word.from64(addr), 0xf1)
+  return ((r.status == 1 && r.out.n == 32) ? word.load32(r.out.p).a : 0)
+}
+
+fn viaCache(cache: *CodeCache, code: []const u8, fork: u32, tier: u32) -> u64 {
+  var world = newWorld(fork, tier)
+  var wh = world
+  var w = mr(&mut wh)
+  codecache.attach(w, cache)
+  var out = callAt(w, 0x1000, code)
+  freeWorld(world)
+  return out
+}
+
+test "codeCacheKeysOnCodeAndFork" {
+  setup()
+  var tiers: [2]u32 = {state.TIER_ADAPTIVE, state.TIER_FORCE1}
+  var t: usize = 0
+  while (t < 2) {
+    var cache = codecache.newCache(1048576)
+    var ch = cache
+    var c = mr(&mut ch)
+    // Count down from 5, then return 7. PUSH0 fails before Shanghai.
+    var code: [20]u8 = {0x60, 5, 0x5b, 0x60, 1, 0x90, 3, 0x80, 0x60, 2, 0x57, 0x60, 7, 1, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3}
+    var i: usize = 0
+    while (i < 4) {
+      if (viaCache(cache, code, state.OSAKA, tiers[t]) != 7) { base.fatal("cached result") }
+      i = i + 1
+    }
+    if (c.hits != 3 || c.misses != 1) { base.fatal("cache reuse") }
+    code[12] = 9
+    if (viaCache(cache, code, state.OSAKA, tiers[t]) != 9) { base.fatal("stale code") }
+    if (viaCache(cache, code, state.LONDON, tiers[t]) != 0) { base.fatal("stale fork") }
+    if (viaCache(cache, code, state.OSAKA, tiers[t]) != 9 || c.hits != 4) { base.fatal("lost schedule") }
+    t = t + 1
+  }
+}
+
+// Twenty accounts share one code, and each gets hot without a cache hit.
+test "codeCacheCompilesASharedEntryOnce" {
+  setup()
+  var world = newWorld(state.OSAKA, state.TIER_ADAPTIVE)
+  var wh = world
+  var w = mr(&mut wh)
+  codecache.attach(w, codecache.newCache(1048576))
+  var code: [8]u8 = {0x60, 7, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3}
+  var i: u64 = 0
+  while (i < 60) {
+    if (callAt(w, 0x1000 + i % 20, code) != 7) { base.fatal("shared entry") }
+    i = i + 1
+  }
+  freeWorld(world)
+}
+
+test "codeCacheStaysInsideItsLimit" {
+  setup()
+  var cache = codecache.newCache(1048576)
+  var ch = cache
+  var c = mr(&mut ch)
+  var body: [20]u8 = {0x60, 5, 0x5b, 0x60, 1, 0x90, 3, 0x80, 0x60, 2, 0x57, 0x60, 7, 1, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3}
+  var code: [4000]u8 = {}
+  var big: [49152]u8 = {}
+  var i: usize = 0
+  while (i < 20) {
+    code[i] = body[i]
+    big[i] = body[i]
+    i = i + 1
+  }
+  // An attached world pins the arena.
+  var pin = newWorld(state.OSAKA, state.TIER_ADAPTIVE)
+  var ph = pin
+  codecache.attach(mr(&mut ph), cache)
+  var k: u8 = 1
+  while (k <= 40) {
+    if (k == 21) {
+      if (!c.full || c.flushes != 0) { base.fatal("flush under a live world") }
+      freeWorld(pin)
+    }
+    code[12] = k
+    if (viaCache(cache, code, state.OSAKA, state.TIER_ADAPTIVE) != @cast<u64>(k)) { base.fatal("full cache result") }
+    if (c.arena.bytes > c.limit) { base.fatal("cache limit") }
+    k = k + 1
+  }
+  if (c.flushes == 0) { base.fatal("full cache never flushed") }
+  c.full = false
+  if (viaCache(cache, big, state.OSAKA, state.TIER_ADAPTIVE) != 7 || c.full) { base.fatal("oversized code") }
 }

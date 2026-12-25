@@ -149,6 +149,11 @@ The profile times the ordinary transaction call. Separate replays count dispatch
 opcodes, and must match its outcome. [PERF_REVIEW.md](PERF_REVIEW.md) covers the timing
 boundaries, cache keys, stack guards and remaining costs.
 
+### Code cache
+
+`GUILLOTINE_SILK_CODE_CACHE=<MiB>` keeps Tier 1 schedules across worlds in one process, such as
+EEST cases and `--mode cold` samples. It is off by default. See [src/codecache.silk](src/codecache.silk).
+
 ## Limits
 
 - The executable targets Linux x86-64 in the project container. The host shim re-executes itself
