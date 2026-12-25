@@ -10,7 +10,7 @@ Osaka, including every precompile from `0x01` to `0x11` and P256VERIFY at `0x100
 
 Run the commands below from a machine with an authenticated `cfbox` installation. All builds,
 tests, fixtures and benchmarks run in a 4-vCPU Cloudflare Container through `scripts/cf_run.sh`.
-It installs Silk `11720-b28c078ec86d` and checks the Linux x86-64 archive against the pinned
+It installs Silk `11721-3c56c788aea8` and checks the Linux x86-64 archive against the pinned
 SHA-256 from the [official release manifest](https://releases.silklang.org/releases.json).
 For a compiler-only check, run `NEED_DEPS=0 ./scripts/cf_run.sh 'silk -fsyntax-only src/main.silk'`.
 

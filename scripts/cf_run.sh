@@ -41,8 +41,8 @@ mkdir -p /opt/silk /opt/evm-deps /tmp/bins /tmp/workloads /tmp/eest
 PIDS=()
 # https://releases.silklang.org/releases.json (linux-x86_64)
 (
-  release=11720-b28c078ec86d
-  sha256=186f8cde33a51df8aeeb52e76d95af6c47b84390c200a721a2f7090719d2f379
+  release=11721-3c56c788aea8
+  sha256=adb3596d70617dce8bda53312c2973ea12641e9d2048f2ea3d9ba1d69d465e9c
   curl -fsSL --retry 3 "https://releases.silklang.org/$release/silk-linux-x86_64.tar.gz" -o /tmp/silk.tar.gz
   echo "$sha256  /tmp/silk.tar.gz" | sha256sum -c -
   echo "Silk $release (linux-x86_64)"
