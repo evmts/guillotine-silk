@@ -10,6 +10,7 @@ import state
 import analysis { initTables }
 import trie { stateRoot }
 import vm { initScratch, newFrame, invoke, createAddress, CallResult }
+import edge_tests
 
 fn limbs(d: u64, c: u64, b: u64, a: u64) -> U256 { return U256 { .a = a, .b = b, .c = c, .d = d } }
 
