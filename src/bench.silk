@@ -10,6 +10,7 @@ import word
 import state { World, newWorld, freeWorld, account, codeHash }
 import state
 import analysis { compile, MAX_SCHEDULED }
+import codecache
 import json
 import tx { initAccount, prepare, floorGas }
 import observe
@@ -224,6 +225,8 @@ pub fn benchMain() -> i32 {
     }
     return observe.finish(name, cold, reference.status == 1, @cast<u64>(limit - reference.gas), reference.out, wall)
   }
+  // The reference run never borrows the cache, so it checks every sample.
+  var codeCache = codecache.shared()
   var samples = manyOf<u64>(unsafe { h_alloc(@cast<usize>(max) * 8 + 8) })
   var n: usize = 0
   var total: u64 = 0
@@ -235,6 +238,7 @@ pub fn benchMain() -> i32 {
     var f = newFrame(account(w, word.zero()))
     setup(w, root, shared, &mut f)
     var start = unsafe { h_now_ns() }
+    if (codeCache != 0) { codecache.attach(w, codeCache) }
     var r = call(false, w, &mut f, limit)
     var took = unsafe { h_now_ns() } - start
     if (!sameResult(&r, &reference)) {
@@ -251,6 +255,7 @@ pub fn benchMain() -> i32 {
     round = round + 1
   }
   unsafe { h_sort_u64(samples, n) }
+  codecache.report()
   var median = (rw(samples, n / 2) + rw(samples, (n - 1) / 2)) / 2
   var o = newOut()
   put(&mut o, "{\"status\":\"ok\",\"engine\":\"guillotine-silk\",\"workload\":\"")

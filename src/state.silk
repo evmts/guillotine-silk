@@ -53,6 +53,7 @@ pub struct Chunk {
 /// A bump allocator over pooled chunks.
 pub struct Arena {
   pub head: *Chunk,
+  pub bytes: usize,
 }
 
 /// Freed chunks, one list per power-of-two size class.
@@ -130,6 +131,7 @@ fn allocSlow(a: &mut Arena, n: usize) -> *u8 {
     a.head = fresh
   }
   f.used = n
+  a.bytes = a.bytes + f.size
   return chunkData(fresh)
 }
 
@@ -150,6 +152,7 @@ pub fn dupBytes(a: &mut Arena, p: *const u8, n: usize) -> Bytes {
 
 /// Returns every chunk to the pool.
 pub fn clearArena(a: &mut Arena) -> void {
+  a.bytes = 0
   var ph = pool()
   var p = mr(&mut ph)
   while (a.head != 0) {
@@ -194,6 +197,25 @@ pub struct Schedule {
   /// Before materialization, eight pairs of byte offset and visit count.
   pub visits: [8]u32,
   pub fork: u32,
+  /// With `fork`, its `CodeCache` key.
+  pub codeHash: U256,
+  pub codeLen: usize,
+  pub next: *Schedule,
+}
+
+/// See `codecache`.
+pub struct CodeCache {
+  pub arena: Arena,
+  pub buckets: [4096]*Schedule,
+  pub limit: usize,
+  /// Attached worlds, which may point into the arena.
+  pub live: usize,
+  /// A schedule that would fit an empty cache was refused.
+  pub full: bool,
+  pub hits: u64,
+  pub misses: u64,
+  pub refused: u64,
+  pub flushes: u64,
 }
 
 pub struct Account {
@@ -239,6 +261,7 @@ pub struct World {
   pub journalCap: usize,
   pub fork: u32,
   pub tier: u32,
+  pub cache: *CodeCache,
   pub origin: U256,
   pub price: U256,
   pub coinbase: U256,
@@ -277,6 +300,11 @@ pub fn newWorld(fork: u32, tier: u32) -> *World {
 pub fn freeWorld(wh0: *World) -> void {
   var wh = wh0
   var w = mr(&mut wh)
+  if (w.cache != 0) {
+    var ch = nn(w.cache)
+    var c = mr(&mut ch)
+    c.live = c.live - 1
+  }
   clearArena(&mut w.arena)
   unsafe { h_free(bytesOf<World>(wh0)) }
 }
