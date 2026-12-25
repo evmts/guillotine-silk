@@ -179,6 +179,11 @@ truncated or unusable. Every step compares `pc`, `op`, `gas`, `depth`, `memSize`
 the end compares success, output and gas. A workload that a reference EVM would reject, such as
 one above the Osaka transaction gas cap, is refused at export.
 
+### Code cache
+
+`GUILLOTINE_SILK_CODE_CACHE=<MiB>` keeps Tier 1 schedules across worlds in one process, such as
+EEST cases and `--mode cold` samples. It is off by default. See [src/codecache.silk](src/codecache.silk).
+
 ## Limits
 
 - The executable targets Linux x86-64 in the project container. The host shim re-executes itself

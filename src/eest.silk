@@ -10,6 +10,7 @@ import word
 import keccak { keccak }
 import state { newWorld, freeWorld }
 import state
+import codecache
 import json
 import trie { rlp, stateRoot }
 import tx { transaction, initAccount, blobFee, exceptionName }
@@ -74,6 +75,7 @@ fn runCase(t: *J, p: *J, h: u32, tier: u32, forkName: Bytes, name: Bytes, index:
   var world = newWorld(h, tier)
   var wh = world
   var w = mr(&mut wh)
+  codecache.attach(w, codecache.shared())
   w.chain = word.from64(1)
   w.fixtureHashes = true
   var env = json.get(t, "env")
@@ -223,6 +225,7 @@ pub fn eestMain() -> i32 {
     if (x >= @cast<u64>(files)) { break }
     runFile(unsafe { h_walk_path(@cast<usize>(x)) }, filter, tier, counters)
   }
+  codecache.report()
   if (me != 0) {
     unsafe { h_exit(0) }
     return 0
