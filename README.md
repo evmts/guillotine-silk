@@ -34,7 +34,16 @@ fails 1,619 cases, so a pass is evidence.
 ./scripts/check.sh    # syntax check, unit tests, release build
 ./scripts/eest.sh     # all 66,652 cases in adaptive, Tier 0 and Tier 1 modes
 ./scripts/bench.sh    # 45 workloads, cold and warm, against the Zig reference runner
+NEED_BENCH=1 ./scripts/cf_run.sh './scripts/build.sh && python3 scripts/check_precompiles.py'
 ```
+
+`check_precompiles.py` calls `h_precompile` in `build/libguillotine.so` and the same precompile in the
+Zig runner, on the six forks from Byzantium to Osaka that added or repriced one. Success, gas and
+output must match with ample gas, at the exact fee and one gas below it. Most cases also pin the exact
+result that the EIP requires. The script checks that wrong inputs, an older fork's fees and a runner
+recorded from another revision are rejected. It does not run the Silk interpreter unless
+`--peer guillotine-silk=build/guillotine-silk-bench` is given. Outside the container, build the library
+with `-DEVM_DEPS='"/path/to/evm-deps"'` and set `GUILLOTINE_LIB`, `ZIG_RUNNER` and `WORKLOADS`.
 
 ## Performance
 

@@ -15,6 +15,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef EVM_DEPS
+#define EVM_DEPS "/opt/evm-deps"
+#endif
 typedef uint8_t B;
 typedef int64_t Gas;
 typedef unsigned __int128 W;
@@ -361,7 +364,7 @@ extern int load_trusted_setup_file(void *, FILE *, uint64_t);
 extern int verify_kzg_proof(bool *, const void *, const void *, const void *,
                             const void *, const void *);
 static void init_kzg(void) {
-  FILE *f = fopen("/opt/evm-deps/trusted_setup.txt", "r");
+  FILE *f = fopen(EVM_DEPS "/trusted_setup.txt", "r");
   if (!f || load_trusted_setup_file(settings, f, 0) || fclose(f))
     abort();
 }
