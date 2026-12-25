@@ -1,0 +1,334 @@
+{
+ "engine": "@ethereumjs/vm 10.2.0",
+ "note": "Independent cross-check. guillotine-silk itself was not executed.",
+ "storage": {
+  "success": true,
+  "gas_used": 43224,
+  "output_hex": "0x000000000000000000000000000000000000000000000000000000000000002a",
+  "opcodes": 10,
+  "steps": [
+   {
+    "pc": 0,
+    "op": "PUSH1",
+    "gas": 979000,
+    "stack": []
+   },
+   {
+    "pc": 2,
+    "op": "PUSH1",
+    "gas": 978997,
+    "stack": [
+     42
+    ]
+   },
+   {
+    "pc": 4,
+    "op": "SSTORE",
+    "gas": 978994,
+    "stack": [
+     42,
+     1
+    ]
+   },
+   {
+    "pc": 5,
+    "op": "PUSH1",
+    "gas": 956894,
+    "stack": []
+   },
+   {
+    "pc": 7,
+    "op": "SLOAD",
+    "gas": 956891,
+    "stack": [
+     1
+    ]
+   },
+   {
+    "pc": 8,
+    "op": "PUSH1",
+    "gas": 956791,
+    "stack": [
+     42
+    ]
+   },
+   {
+    "pc": 10,
+    "op": "MSTORE",
+    "gas": 956788,
+    "stack": [
+     42,
+     0
+    ]
+   },
+   {
+    "pc": 11,
+    "op": "PUSH1",
+    "gas": 956782,
+    "stack": []
+   },
+   {
+    "pc": 13,
+    "op": "PUSH1",
+    "gas": 956779,
+    "stack": [
+     32
+    ]
+   },
+   {
+    "pc": 15,
+    "op": "RETURN",
+    "gas": 956776,
+    "stack": [
+     32,
+     0
+    ]
+   }
+  ]
+ },
+ "storage_value_2b": {
+  "success": true,
+  "gas_used": 43224,
+  "output_hex": "0x000000000000000000000000000000000000000000000000000000000000002b",
+  "opcodes": 10
+ },
+ "storage_low_gas": {
+  "success": false,
+  "gas_used": 43000,
+  "output_hex": "0x",
+  "opcodes": 3
+ },
+ "loop": {
+  "success": true,
+  "gas_used": 23918,
+  "output_hex": "0x0000000000000000000000000000000000000000000000000000000000000064",
+  "opcodes": 806,
+  "first_steps": [
+   {
+    "pc": 0,
+    "op": "PUSH1",
+    "gas": 979000,
+    "stack": []
+   },
+   {
+    "pc": 2,
+    "op": "JUMPDEST",
+    "gas": 978997,
+    "stack": [
+     0
+    ]
+   },
+   {
+    "pc": 3,
+    "op": "PUSH1",
+    "gas": 978996,
+    "stack": [
+     0
+    ]
+   },
+   {
+    "pc": 5,
+    "op": "ADD",
+    "gas": 978993,
+    "stack": [
+     0,
+     1
+    ]
+   },
+   {
+    "pc": 6,
+    "op": "DUP1",
+    "gas": 978990,
+    "stack": [
+     1
+    ]
+   },
+   {
+    "pc": 7,
+    "op": "PUSH1",
+    "gas": 978987,
+    "stack": [
+     1,
+     1
+    ]
+   },
+   {
+    "pc": 9,
+    "op": "GT",
+    "gas": 978984,
+    "stack": [
+     1,
+     1,
+     100
+    ]
+   },
+   {
+    "pc": 10,
+    "op": "PUSH1",
+    "gas": 978981,
+    "stack": [
+     1,
+     1
+    ]
+   },
+   {
+    "pc": 12,
+    "op": "JUMPI",
+    "gas": 978978,
+    "stack": [
+     1,
+     1,
+     2
+    ]
+   },
+   {
+    "pc": 2,
+    "op": "JUMPDEST",
+    "gas": 978968,
+    "stack": [
+     1
+    ]
+   },
+   {
+    "pc": 3,
+    "op": "PUSH1",
+    "gas": 978967,
+    "stack": [
+     1
+    ]
+   },
+   {
+    "pc": 5,
+    "op": "ADD",
+    "gas": 978964,
+    "stack": [
+     1,
+     1
+    ]
+   },
+   {
+    "pc": 6,
+    "op": "DUP1",
+    "gas": 978961,
+    "stack": [
+     2
+    ]
+   },
+   {
+    "pc": 7,
+    "op": "PUSH1",
+    "gas": 978958,
+    "stack": [
+     2,
+     2
+    ]
+   },
+   {
+    "pc": 9,
+    "op": "GT",
+    "gas": 978955,
+    "stack": [
+     2,
+     2,
+     100
+    ]
+   },
+   {
+    "pc": 10,
+    "op": "PUSH1",
+    "gas": 978952,
+    "stack": [
+     2,
+     1
+    ]
+   },
+   {
+    "pc": 12,
+    "op": "JUMPI",
+    "gas": 978949,
+    "stack": [
+     2,
+     1,
+     2
+    ]
+   },
+   {
+    "pc": 2,
+    "op": "JUMPDEST",
+    "gas": 978939,
+    "stack": [
+     2
+    ]
+   },
+   {
+    "pc": 3,
+    "op": "PUSH1",
+    "gas": 978938,
+    "stack": [
+     2
+    ]
+   },
+   {
+    "pc": 5,
+    "op": "ADD",
+    "gas": 978935,
+    "stack": [
+     2,
+     1
+    ]
+   }
+  ],
+  "last_steps": [
+   {
+    "pc": 12,
+    "op": "JUMPI",
+    "gas": 976107,
+    "stack": [
+     100,
+     0,
+     2
+    ]
+   },
+   {
+    "pc": 13,
+    "op": "PUSH1",
+    "gas": 976097,
+    "stack": [
+     100
+    ]
+   },
+   {
+    "pc": 15,
+    "op": "MSTORE",
+    "gas": 976094,
+    "stack": [
+     100,
+     0
+    ]
+   },
+   {
+    "pc": 16,
+    "op": "PUSH1",
+    "gas": 976088,
+    "stack": []
+   },
+   {
+    "pc": 18,
+    "op": "PUSH1",
+    "gas": 976085,
+    "stack": [
+     32
+    ]
+   },
+   {
+    "pc": 20,
+    "op": "RETURN",
+    "gas": 976082,
+    "stack": [
+     32,
+     0
+    ]
+   }
+  ]
+ }
+}
