@@ -1,0 +1,202 @@
+//! Unit tests for the edges of consensus rules. Expected values come from the EIPs, from the gas
+//! sums written beside each case, or from an independent trie implementation.
+
+import base { mr, wb }
+import base
+import word { U256 }
+import word
+import state { World, Account, newWorld, freeWorld, account, slot }
+import state
+import analysis { initTables }
+import trie { stateRoot }
+import vm { initScratch, newFrame, invoke }
+
+fn limbs(d: u64, c: u64, b: u64, a: u64) -> U256 { return U256 { .a = a, .b = b, .c = c, .d = d } }
+
+fn nibble(c: u8) -> u8 {
+  if (c >= 97) { return c - 87 }
+  return c - 48
+}
+
+/// Installs hexadecimal bytecode at `at`.
+fn place(w: &mut World, at: u64, hex: []const u8) -> *Account {
+  var n = hex.len / 2
+  var p = state.alloc(&mut w.arena, n + 1)
+  var i: usize = 0
+  while (i < n) {
+    wb(p, i, nibble(hex[2 * i]) * 16 + nibble(hex[2 * i + 1]))
+    i = i + 1
+  }
+  var h = account(w, word.from64(at))
+  var ah = h
+  var a = mr(&mut ah)
+  a.flags = state.EXISTS
+  a.balance = word.from64(10)
+  a.code = p
+  a.codeLen = n
+  return h
+}
+
+fn open(fork: u32, tier: u32) -> *World {
+  initTables()
+  initScratch()
+  return newWorld(fork, tier)
+}
+
+/// Runs `hex` in every tier, as a call or as init code. Checks the status, the remaining gas and
+/// the length of the deployed code.
+fn expect(fork: u32, op: u64, hex: []const u8, gas: i64, status: i32, left: i64, len: usize, what: []const u8) -> void {
+  var tier: u32 = 0
+  while (tier < 3) {
+    var world = open(fork, tier)
+    var wh = world
+    var w = mr(&mut wh)
+    var source = place(w, 0x1000, hex)
+    var h = ((op == 0xf0) ? account(w, word.from64(0x5000)) : source)
+    var f = newFrame(h)
+    f.code = mr(&mut source).code
+    f.codeLen = hex.len / 2
+    f.gas = gas
+    var r = invoke(w, &mut f, word.from64(0x1000), op)
+    if (r.status != status || r.gas != left) { base.fatal(what) }
+    if (op == 0xf0 && mr(&mut h).codeLen != len) { base.fatal(what) }
+    freeWorld(world)
+    tier = tier + 1
+  }
+}
+
+fn calls(hex: []const u8, gas: i64, status: i32, left: i64, what: []const u8) -> void {
+  expect(state.OSAKA, 0xf1, hex, gas, status, left, 0, what)
+}
+
+test "divisionAddsBackAfterOvershoot" {
+  // Knuth D step D6: the estimate is one too large and the divisor must be added back.
+  // (2^255 - 2^192 + 2^191) = (2^64 - 2) * (2^191 + 1) + (2^191 - 2^64 + 2).
+  var x = limbs(0x7fffffffffffffff, 0x8000000000000000, 0, 0)
+  var y = limbs(0, 0x8000000000000000, 0, 1)
+  if (!word.eq(word.divide(x, y, false), word.from64(0xfffffffffffffffe))) { base.fatal("add-back quotient") }
+  if (!word.eq(word.divide(x, y, true), limbs(0, 0x7fffffffffffffff, 0xffffffffffffffff, 2))) { base.fatal("add-back remainder") }
+}
+
+/// The root of two funded accounts and one that is touched, empty and swept by EIP-161.
+fn smallRoot(b: u64) -> U256 {
+  var world = open(state.OSAKA, 0)
+  var wh = world
+  var w = mr(&mut wh)
+  var at: [3]u64 = {5, b, 0xdead}
+  var i: usize = 0
+  while (i < 3) {
+    var h = account(w, word.from64(at[i]))
+    var a = mr(&mut h)
+    a.flags = state.EXISTS | state.TOUCHED
+    if (i < 2) {
+      a.nonce = @cast<u64>(i + 1)
+      a.balance = word.from64(@cast<u64>(i + 5))
+    }
+    i = i + 1
+  }
+  var r = stateRoot(w)
+  freeWorld(world)
+  return r
+}
+
+test "stateRootBuildsExtensionNodes" {
+  // The hashed addresses share exactly one, then exactly two leading nibbles, so the root is an
+  // extension node with an odd, then an even path.
+  if (!word.eq(smallRoot(8), limbs(0xd521e6546279a1ed, 0xe733b6eb3cb2e0dd, 0x32e7ae7441a3783c, 0x219bfc61b0991d99))) { base.fatal("odd path") }
+  if (!word.eq(smallRoot(15), limbs(0x3c663c4535cfe08e, 0x174ed156b8895ca9, 0x3761ce044de557d1, 0xf64fa035f86bbcca))) { base.fatal("even path") }
+}
+
+test "memoryAndStipendGasLimits" {
+  // PUSH1, PUSH2, MSTORE (9) and 768 words: 3 * 768 + 768 * 768 / 512 = 3456.
+  calls("6001615fe05200", 3465, 1, 0, "quadratic memory gas")
+  calls("6001615fe05200", 3464, 0, 0, "one gas short of memory")
+  calls("5f5f19f3", 1000000, 1, 999993, "empty return at the maximum offset")
+  // EIP-2200: SSTORE fails with 2300 gas or less, before the 2100 + 100 of a cold no-op.
+  calls("5f5f5500", 2304, 0, 0, "2300 gas at SSTORE")
+  calls("5f5f5500", 2305, 1, 101, "2301 gas at SSTORE")
+}
+
+test "returnDataCopyChecksItsSource" {
+  // STATICCALL to the identity precompile returns 32 bytes for 2637 gas: 14 + 3 (memory) +
+  // 2600 (cold) + 18 (identity) + 2.
+  calls("5f5f60205f60045afa505f60205f3e00", 1000000, 1, 997353, "empty copy at the end")
+  calls("5f5f60205f60045afa505f60215f3e00", 1000000, 0, 0, "empty copy past the end")
+  calls("5f5f60205f60045afa50602060015f3e00", 1000000, 0, 0, "copy crosses the end")
+}
+
+test "deployedCodeLimits" {
+  // RETURN(0, 24576): 5 + 3456 (memory) + 200 * 24576 (deposit) = 4918661.
+  expect(state.OSAKA, 0xf0, "6160005ff3", 4918661, 1, 0, 24576, "largest code")
+  expect(state.OSAKA, 0xf0, "6160005ff3", 4918660, 0, 0, 0, "deposit one gas short")
+  expect(state.OSAKA, 0xf0, "6160015ff3", 9000000, 0, 0, 0, "code too large")
+  // EIP-3541 rejects a leading 0xef from London. The run costs 18 gas and the deposit 200.
+  expect(state.BERLIN, 0xf0, "60ef60005360016000f3", 1000, 1, 782, 1, "0xef before London")
+  expect(state.LONDON, 0xf0, "60ef60005360016000f3", 1000, 0, 0, 0, "0xef from London")
+}
+
+/// Runs `parent`, which calls `child` at 0x3000, in every tier. Slot 1 of the child starts at 7.
+/// Checks the returned word, then the gas if `left` is positive, then the traces of the child
+/// unless `left` is negative.
+fn plays(parent: []const u8, child: []const u8, out: u64, left: i64, logs: usize, refund: i64, value: u64, what: []const u8) -> void {
+  var tier: u32 = 0
+  while (tier < 3) {
+    var world = open(state.OSAKA, tier)
+    var wh = world
+    var w = mr(&mut wh)
+    var f = newFrame(place(w, 0x1000, parent))
+    var ch = place(w, 0x3000, child)
+    _ = place(w, 0x4000, "600160015500")
+    var c = mr(&mut ch)
+    var sh = slot(w, c, word.from64(1))
+    var s = mr(&mut sh)
+    s.original = word.from64(7)
+    s.v = word.from64(7)
+    f.gas = 1000000
+    var r = invoke(w, &mut f, word.from64(0x1000), 0xf1)
+    if (r.status != 1 || r.out.n != 32 || !word.eq(word.load32(r.out.p), word.from64(out))) { base.fatal(what) }
+    if (left > 0 && r.gas != left) { base.fatal(what) }
+    if (left >= 0) {
+      if (w.logsLen != logs || w.refund != refund || c.nonce != 0) { base.fatal(what) }
+      if (!word.eq(s.v, word.from64(value))) { base.fatal(what) }
+      if (value == 7 && !word.isZero(s.transient)) { base.fatal(what) }
+      if (value == 0 && !word.eq(s.transient, word.from64(9))) { base.fatal(what) }
+    }
+    freeWorld(world)
+    tier = tier + 1
+  }
+}
+
+test "callsForwardGasByEip150AndAddTheStipend" {
+  // The child returns GAS, which costs it 2 of its 15 gas. The parent has 1000000 - 16 (pushes)
+  // - 3 (memory) - 2600 (cold) = 997381 and keeps 997381 / 64 = 15584.
+  plays("60205f5f5f5f6130005af15060205ff3", "5a5f5260205ff3", 981795, 997359, 0, 0, 7, "all but one 64th")
+  // CALL with value 1 and 1000 gas: the child gets 1000 + 2300, the parent pays 9000 more.
+  plays("60205f5f5f60016130006103e8f15060205ff3", "5a5f5260205ff3", 3298, 990657, 0, 0, 7, "stipend")
+}
+
+/// The child must fail without a trace under STATICCALL and succeed under CALL.
+fn guarded(child: []const u8, what: []const u8) -> void {
+  plays("5f5f5f5f6130005afa5f5260205ff3", child, 0, 0, 0, 0, 7, what)
+  plays("5f5f5f5f5f6130005af15f5260205ff3", child, 1, -1, 0, 0, 7, what)
+}
+
+test "staticCallsRejectEveryStateChange" {
+  guarded("600160015500", "static SSTORE")
+  guarded("600160015d00", "static TSTORE")
+  guarded("5f5fa000", "static LOG0")
+  guarded("5f5f5ff000", "static CREATE")
+  guarded("5fff", "static SELFDESTRUCT")
+  guarded("5f5f5f5f60015f5af100", "static CALL with value")
+  // The child returns the success flag of a plain CALL to 0x4000, which stores.
+  // Combine the inner success flag with ISZERO(STATICCALL) so an outer failure also fails the test.
+  plays("60205f5f5f6130005afa155f51175f5260205ff3", "5f5f5f5f5f6140005af15f5260205ff3", 0, 0, 0, 0, 7, "nested static store")
+}
+
+test "failedCallsRollBackStorageLogsAndRefunds" {
+  // SSTORE(1, 0) over 7, TSTORE(1, 9), LOG0, then STOP, REVERT or INVALID. One empty log is
+  // RLP([address, [], ""]): 24 bytes. EIP-3529 refunds 4800.
+  plays("5f5f5f5f5f6130005af15f5260205ff3", "5f600155600960015d5f5fa000", 1, 0, 24, 4800, 0, "committed call")
+  plays("5f5f5f5f5f6130005af15f5260205ff3", "5f600155600960015d5f5fa05f5ffd", 0, 0, 0, 0, 7, "reverted call")
+  plays("5f5f5f5f5f6130005af15f5260205ff3", "5f600155600960015d5f5fa0fe", 0, 0, 0, 0, 7, "failed call")
+}

@@ -34,7 +34,15 @@ fails 1,619 cases, so a pass is evidence.
 ./scripts/check.sh    # syntax check, unit tests, release build
 ./scripts/eest.sh     # all 66,652 cases in adaptive, Tier 0 and Tier 1 modes
 ./scripts/bench.sh    # 45 workloads, cold and warm, against the Zig reference runner
+NEED_BENCH=1 ./scripts/cf_run.sh './scripts/build.sh && python3 scripts/check_precompiles.py'
 ```
+
+`check_precompiles.py` calls `h_precompile` in `build/libguillotine.so` and the same precompile in the
+Zig runner, on the six forks from Byzantium to Osaka that added or repriced one. Success, gas and
+output must match with ample gas, at the exact fee and one gas below it. Most cases also pin the exact
+result that the EIP requires. The script checks that wrong inputs, an older fork's fees and a runner
+recorded from another revision are rejected. It does not run the Silk interpreter unless
+`--peer guillotine-silk=build/guillotine-silk-bench` is given. Inside the container, an alternate library can use `-DEVM_DEPS='"/path/to/evm-deps"'`. Set `GUILLOTINE_LIB`, `ZIG_RUNNER` and `WORKLOADS` to the matching paths.
 
 ## Performance
 
@@ -102,6 +110,7 @@ paired timings and regressions.
 | `src/eest.silk`, `src/bench.silk` | the state-test runner and the benchmark runner |
 | `src/observe.silk` | EIP-3155 step output and fleet profiles |
 | `src/tests.silk` | unit tests |
+| `scripts/step_diff.py` | step-by-step comparison with go-ethereum and revm traces |
 | `native/precompiles.c` | cryptographic precompiles over `/opt/evm-deps`, GMP and OpenSSL |
 | `native/host.c` | arguments, files, JSON (yyjson), worker processes |
 
@@ -148,6 +157,27 @@ NEED_BENCH=1 ./scripts/cf_run.sh './scripts/build.sh && python3 scripts/check_tr
 The profile times the ordinary transaction call. Separate replays count dispatches and raw
 opcodes, and must match its outcome. [PERF_REVIEW.md](PERF_REVIEW.md) covers the timing
 boundaries, cache keys, stack guards and remaining costs.
+
+### Comparing steps with go-ethereum or revm
+
+`scripts/step_diff.py` finds the first instruction where a `--trace` run and another EVM disagree.
+It rewrites a workload as a state test, which go-ethereum's `evm` and revm's `revme` both run, and
+compares the traces. It needs only Python. The reference tools are not part of the container.
+
+```sh
+python3 scripts/step_diff.py export counter.json counter.state.json
+build/guillotine-silk-bench --workload counter.json --trace silk.jsonl        # in the container
+evm statetest --trace --trace.format json counter.state.json > geth.jsonl 2>&1
+revme statetest --json counter.state.json > revm.jsonl 2>&1
+python3 scripts/step_diff.py diff silk.jsonl geth.jsonl --workload counter.json
+python3 scripts/test_step_diff.py                                            # its unit tests
+```
+
+Both reference tools report a root mismatch after the trace, because the exported test has no
+expected roots. The exit status is 0 if the traces agree, 1 if they diverge and 2 if an input is
+truncated or unusable. Every step compares `pc`, `op`, `gas`, `depth`, `memSize` and the stack;
+the end compares success, output and gas. A workload that a reference EVM would reject, such as
+one above the Osaka transaction gas cap, is refused at export.
 
 ## Limits
 
