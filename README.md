@@ -102,6 +102,7 @@ paired timings and regressions.
 | `src/eest.silk`, `src/bench.silk` | the state-test runner and the benchmark runner |
 | `src/observe.silk` | EIP-3155 step output and fleet profiles |
 | `src/tests.silk` | unit tests |
+| `scripts/step_diff.py` | step-by-step comparison with go-ethereum and revm traces |
 | `native/precompiles.c` | cryptographic precompiles over `/opt/evm-deps`, GMP and OpenSSL |
 | `native/host.c` | arguments, files, JSON (yyjson), worker processes |
 
@@ -148,6 +149,27 @@ NEED_BENCH=1 ./scripts/cf_run.sh './scripts/build.sh && python3 scripts/check_tr
 The profile times the ordinary transaction call. Separate replays count dispatches and raw
 opcodes, and must match its outcome. [PERF_REVIEW.md](PERF_REVIEW.md) covers the timing
 boundaries, cache keys, stack guards and remaining costs.
+
+### Comparing steps with go-ethereum or revm
+
+`scripts/step_diff.py` finds the first instruction where a `--trace` run and another EVM disagree.
+It rewrites a workload as a state test, which go-ethereum's `evm` and revm's `revme` both run, and
+compares the traces. It needs only Python; the reference tools are not part of the container.
+
+```sh
+python3 scripts/step_diff.py export counter.json counter.state.json
+build/guillotine-silk-bench --workload counter.json --trace silk.jsonl        # in the container
+evm statetest --trace --trace.format json counter.state.json > geth.jsonl 2>&1
+revme statetest --json counter.state.json > revm.jsonl 2>&1
+python3 scripts/step_diff.py diff silk.jsonl geth.jsonl --workload counter.json
+python3 scripts/test_step_diff.py                                            # its unit tests
+```
+
+Both reference tools report a root mismatch after the trace, because the exported test has no
+expected roots. The exit status is 0 if the traces agree, 1 if they diverge and 2 if an input is
+truncated or unusable. Every step compares `pc`, `op`, `gas`, `depth`, `memSize` and the stack;
+the end compares success, output and gas. A workload that a reference EVM would reject, such as
+one above the Osaka transaction gas cap, is refused at export.
 
 ## Limits
 
