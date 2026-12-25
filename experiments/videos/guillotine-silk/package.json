@@ -1,0 +1,6 @@
+{
+  "name": "guillotine-silk-video-crosscheck",
+  "private": true,
+  "type": "module",
+  "dependencies": { "@ethereumjs/vm": "10.2.0" }
+}
