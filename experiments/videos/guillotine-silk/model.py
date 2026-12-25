@@ -60,7 +60,7 @@ def region(code, start, eager=False):
             continue
         open_block()
         if op == PUSH1:
-            imm, after = code[pc + 1], code[pc + 2] if pc + 2 < len(code) else 0
+            imm, after = (code[pc + 1] if pc + 1 < len(code) else 0), code[pc + 2] if pc + 2 < len(code) else 0
             use(op)
             pc += 3
             pair = (f"PUSH1 {imm}", NAMES.get(after, "?"))
@@ -162,7 +162,7 @@ def run(code, mode="adaptive", gas=1_000_000 - 21_000):
         dispatches["T0"] += 1
         gas -= COST[op]
         if op == PUSH1:
-            step(op, code[pc + 1])
+            step(op, (code[pc + 1] if pc + 1 < len(code) else 0))
             pc += 2
         elif op == JUMPI:
             opcodes += 1
@@ -180,6 +180,8 @@ def run(code, mode="adaptive", gas=1_000_000 - 21_000):
 
 def is_jumpdest(code, target):
     """`isJumpdest` with its `backstep`: returns (valid, bytes inspected going back)."""
+    if not 0 <= target < len(code) or code[target] != JUMPDEST:
+        return False, 0
     at, looked = target, 0
     while at:
         for d in range(1, min(at, 32) + 1):

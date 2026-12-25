@@ -14,6 +14,11 @@ const version = JSON.parse(readFileSync(new URL('node_modules/@ethereumjs/vm/pac
 async function run(name, change = () => {}) {
   const load = JSON.parse(readFileSync(new URL(`examples/${name}.json`, here)))
   change(load)
+  if (load.hardfork !== 'OSAKA' || load.block.chain_id !== 1 || load.block.prevrandao !== 0 ||
+      load.block.basefee !== 0 || load.tx.gas_price !== 0 ||
+      load.accounts.some(a => Object.keys(a.storage).length || a.address.toLowerCase() === load.tx.caller.toLowerCase())) {
+    throw new Error('Expected an Osaka mainnet fixture with zero fees and randomness, empty storage and an implicit caller')
+  }
   const common = new Common({ chain: Mainnet, hardfork: Hardfork.Osaka })
   const vm = await createVM({ common })
   const state = vm.stateManager
