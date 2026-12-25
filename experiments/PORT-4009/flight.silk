@@ -1,0 +1,316 @@
+//! Divergence flight recorder: find the first instruction at which two execution strategies of
+//! the same transaction disagree, without writing a trace.
+//!
+//! Both runs fold their state into one 64-bit running digest at every point both tiers share:
+//! JUMPDEST arrival, frame entry and exit, and operations that move stack words into storage, logs
+//! or another frame. A fixed table of 4,096 prefix digests, thinned
+//! as the run grows, bounds the storage. The first differing prefix selects a window. The window
+//! is replayed with one digest per event, and only the straight-line segment that broke is
+//! replayed item by item. Memory and stack words out of reach of DUP16 and SWAP16 stay out of the
+//! running digest. The window replay digests them at a bounded number of events instead, which
+//! finds the event where such state first went wrong even if it surfaced much later. The digest detects accidental divergence. It is not cryptographic.
+
+import base { rb, rw, ww, r32, wmul, shr, loadLe, manyOf, h_map, h_zero }
+import base
+import word
+import word { U256 }
+import fmt { Out, newOut, put, putU64, putHex, flush }
+
+const SLOTS: usize = 4096
+pub const DETAIL: usize = 131072
+
+/// What a run does besides folding the digest.
+pub const RECORD: u32 = 0
+/// Store full-state digests for every event of one window.
+pub const WINDOW: u32 = 1
+/// Store the state before every opcode or item of one segment of one frame.
+pub const SEGMENT: u32 = 2
+/// Write one line per event, the conventional alternative.
+pub const LINES: u32 = 3
+
+const ENTER: usize = 0xfffffffe
+const LEAVE: usize = 0xffffffff
+
+struct Flight {
+  mode: u32,
+  active: bool,
+  events: u64,
+  hash: u64,
+  stride: u64,
+  next: u64,
+  used: usize,
+  prefix: *u64,
+  /// Window replay: the events (lo, hi], and memory digests at multiples of `coarse`.
+  lo: u64,
+  hi: u64,
+  coarse: u64,
+  dense: *u64,
+  denseMem: *u64,
+  /// Per window event: segment start, frame depth, offset and gas.
+  meta: *u64,
+  /// The latest arrival or frame boundary seen at each call depth, for finding where a segment began.
+  last: [1027]u64,
+  midBlock: bool,
+  /// Segment replay.
+  depth: usize,
+  inside: bool,
+  count: usize,
+  rows: *u64,
+  /// Fault injection: kind, handler and which execution of it to corrupt.
+  faultKind: u32,
+  faultHandler: u64,
+  faultAt: u64,
+  faultSeen: u64,
+  /// Where the fault really went in. Only the report reads this, never the search.
+  current: [1027]usize,
+  truthPc: usize,
+  truthDepth: usize,
+  truthEvent: u64,
+  /// The line-per-event alternative.
+  fd: i32,
+  text: Out,
+  written: u64,
+}
+
+static storage: Flight
+
+pub fn flight() -> *Flight { return &mut storage }
+
+inline fn fold(x: u64, y: u64) -> u64 {
+  var p = @cast<u128>(x) * y
+  return @cast<u64>(p) ^ @cast<u64>(p >> 64)
+}
+
+inline fn mix(h: u64, x: u64) -> u64 {
+  var v = wmul(h ^ x, 0xc2b2ae3d27d4eb4f)
+  return v ^ shr(v, 29)
+}
+
+/// The words an instruction can reach, and the height.
+inline fn reach(st: *U256, n: usize) -> u64 {
+  if (n <= 17) { return stackDigest(st, n) }
+  return stackDigest(unsafe { st + (n - 17) }, 17) + @cast<u64>(n)
+}
+
+fn stackDigest(st: *U256, n: usize) -> u64 {
+  var p = unsafe { @cast<*u64>(st) }
+  var h = @cast<u64>(n)
+  var i: usize = 0
+  while (i < 4 * n) {
+    var low = fold(rw(p, i) ^ 0x9e3779b185ebca87, rw(p, i + 1) ^ 0x165667b19e3779f9)
+    var high = fold(rw(p, i + 2) ^ 0x27d4eb2f165667c5, rw(p, i + 3) ^ 0x85ebca77c2b2ae63)
+    h = mix(h, low + high)
+    i = i + 4
+  }
+  return h
+}
+
+pub fn bytesDigest(p: *const u8, n: usize) -> u64 {
+  var h = @cast<u64>(n)
+  var i: usize = 0
+  while (i + 32 <= n) {
+    var low = fold(loadLe(p, i) ^ 0x9e3779b185ebca87, loadLe(p, i + 8) ^ 0x165667b19e3779f9)
+    var high = fold(loadLe(p, i + 16) ^ 0x27d4eb2f165667c5, loadLe(p, i + 24) ^ 0x85ebca77c2b2ae63)
+    h = mix(h, low + high)
+    i = i + 32
+  }
+  while (i < n) {
+    h = mix(h, @cast<u64>(rb(p, i)) + 256)
+    i = i + 1
+  }
+  return h
+}
+
+/// Clears per-run state and keeps the tables and the armed fault.
+pub fn begin(mode: u32, faulty: bool) -> void {
+  var f = flight()
+  f.mode = mode
+  f.events = 0
+  f.hash = 0x243f6a8885a308d3
+  f.stride = 1
+  f.next = 1
+  f.used = 0
+  f.inside = false
+  f.count = 0
+  f.faultSeen = 0
+  f.active = mode == SEGMENT || (faulty && f.faultKind != 0)
+  if (!faulty) { f.faultSeen = 0xffffffffffffffff }
+  unsafe { h_zero(@cast<*u8>(f.last), 1027 * 8) }
+}
+
+pub fn tables(prefix: *u64, dense: *u64, denseMem: *u64, meta: *u64, rows: *u64) -> void {
+  var f = flight()
+  f.prefix = prefix
+  f.dense = dense
+  f.denseMem = denseMem
+  f.meta = meta
+  f.rows = rows
+}
+
+/// Folds one event. Everything here must be equal in two correct engines.
+fn event(depth: usize, pc: usize, gas: i64, st: *U256, height: usize, digest: u64, refund: i64, size: usize, mem: *const u8) -> void {
+  var f = flight()
+  var h = mix(f.hash, digest)
+  h = mix(h, fold(@cast<u64>(gas) ^ 0x9e3779b185ebca87, (@cast<u64>(pc) << 32 | @cast<u64>(depth)) ^ 0x165667b19e3779f9))
+  h = mix(h, @cast<u64>(size) ^ (@cast<u64>(refund) << 32))
+  f.hash = h
+  var n = f.events + 1
+  f.events = n
+  if (n == f.next) {
+    // Thin the table when it is full: keep every second prefix and double the stride.
+    if (f.used == SLOTS) {
+      var i: usize = 0
+      while (i < SLOTS / 2) {
+        ww(f.prefix, i, rw(f.prefix, 2 * i + 1))
+        i = i + 1
+      }
+      f.used = SLOTS / 2
+      f.stride = f.stride * 2
+    }
+    if (n % f.stride == 0) {
+      ww(f.prefix, f.used, h)
+      f.used = f.used + 1
+    }
+    f.next = (n / f.stride + 1) * f.stride
+  }
+  if (f.mode == RECORD) { return }
+  if (f.mode == WINDOW) {
+    if (n > f.lo && n <= f.hi) {
+      var at = @cast<usize>(n - f.lo - 1)
+      ww(f.dense, at, h)
+      ww(f.denseMem, SLOTS + 1 + at, bytesDigest(mem, size) + stackDigest(st, height))
+      // Which event opened the segment that ends here? A frame entry belongs to its caller.
+      var owner: usize = ((pc == ENTER && depth != 0) ? depth - 1 : depth)
+      ww(f.meta, 4 * at, f.last[owner])
+      ww(f.meta, 4 * at + 1, @cast<u64>(owner))
+      ww(f.meta, 4 * at + 2, @cast<u64>(pc))
+      ww(f.meta, 4 * at + 3, @cast<u64>(gas))
+    } else if (n <= f.lo && n % f.coarse == 0) {
+      ww(f.denseMem, @cast<usize>(n / f.coarse), bytesDigest(mem, size) + stackDigest(st, height))
+    }
+  }
+  // Segments open only where gas is comparable, so an effect never opens one.
+  if (!f.midBlock) { f.last[depth] = n }
+  if (f.mode == SEGMENT) {
+    if (n == f.lo) {
+      f.inside = true
+    } else if (n >= f.hi) {
+      f.inside = false
+    }
+  }
+}
+
+fn row(pc: usize, h: u64, gas: i64, st: *U256, n: usize, mem: *const u8, size: usize) -> void {
+  var f = flight()
+  if (f.count >= DETAIL) { base.fatal("segment too long") }
+  var at = f.rows + 8 * f.count
+  ww(at, 0, @cast<u64>(pc))
+  ww(at, 1, h)
+  ww(at, 2, @cast<u64>(gas))
+  ww(at, 3, @cast<u64>(n))
+  ww(at, 4, stackDigest(st, n))
+  ww(at, 5, @cast<u64>(size))
+  ww(at, 6, bytesDigest(mem, size))
+  f.count = f.count + 1
+}
+
+/// The conventional alternative: one JSON line per shared event, with the whole stack.
+fn line(pc: usize, gas: i64, depth: usize, st: *U256, n: usize, size: usize, refund: i64) -> void {
+  var f = flight()
+  var o = &mut f.text
+  put(o, "{\"pc\":")
+  putU64(o, @cast<u64>(pc))
+  put(o, ",\"gas\":")
+  putU64(o, @cast<u64>(gas))
+  put(o, ",\"depth\":")
+  putU64(o, @cast<u64>(depth + 1))
+  put(o, ",\"stack\":[")
+  var buf = base.pad()
+  var i: usize = 0
+  while (i < n) {
+    if (i != 0) { put(o, ",") }
+    word.store32(buf, unsafe { *(st + i) })
+    put(o, "\"0x")
+    putHex(o, base.Bytes { .p = buf, .n = 32 })
+    put(o, "\"")
+    i = i + 1
+  }
+  put(o, "],\"memSize\":")
+  putU64(o, @cast<u64>(size))
+  put(o, ",\"refund\":")
+  putU64(o, @cast<u64>(refund))
+  put(o, "}\n")
+  if (o.n >= 65536) { drain() }
+}
+
+pub fn drain() -> void {
+  var f = flight()
+  f.written = f.written + @cast<u64>(f.text.n)
+  flush(&mut f.text, f.fd)
+}
+
+fn shared(depth: usize, pc: usize, gas: i64, st: *U256, n: usize, refund: i64, size: usize, mem: *const u8) -> void {
+  if (storage.mode == LINES) {
+    line(pc, gas, depth, st, n, size, refund)
+  } else {
+    event(depth, pc, gas, st, n, reach(st, n), refund, size, mem)
+  }
+}
+
+/// Tier 0, before opcode `h`. Handlers 1000 and up are plain opcodes.
+pub inline fn step(refund: i64, pc: usize, h: u64, gas: i64, depth: usize, st: *U256, n: usize, mem: *const u8, size: usize) -> void {
+  if (h == 0x5b) { shared(depth, pc, gas, st, n, refund, size, mem) }
+  if (storage.active && storage.inside && depth == storage.depth) { row(pc, 1000 + h, gas, st, n, mem, size) }
+}
+
+/// Before an operation with side effects. Tier 1 may have charged later gas already, so gas is
+/// left out here. The next arrival covers it.
+pub fn effect(refund: i64, depth: usize, pc: usize, st: *U256, n: usize, mem: *const u8, size: usize) -> void {
+  if (storage.mode == LINES) { return }
+  var f = flight()
+  f.midBlock = true
+  event(depth, pc, 0, st, n, reach(st, n), refund, size, mem)
+  f.midBlock = false
+}
+
+/// Is per-item work needed?
+pub inline fn busy() -> bool { return storage.active }
+
+/// Tier 1, before schedule item `ip`. A block header at a JUMPDEST is a shared event.
+pub fn item(refund: i64, code: *const u8, len: usize, items: *const u64, ip: usize, h: u64, gas: i64, depth: usize, st: *U256, n: usize, mem: *const u8, size: usize) -> void {
+  var pc = @cast<usize>(r32(@cast<*u32>(items) + 2 * (3 * len + 16), ip))
+  if (h == 115 && pc < len && rb(code, pc) == 0x5b) { shared(depth, pc, gas, st, n, refund, size, mem) }
+  if (storage.active) {
+    var f = flight()
+    f.current[depth] = pc
+  }
+  if (storage.active && storage.inside && depth == storage.depth) { row(pc, h, gas, st, n, mem, size) }
+}
+
+/// `code` is the init code of a creation, which the caller read from its memory.
+pub fn enter(depth: usize, gas: i64, input: *const u8, n: usize, code: *const u8, size: usize, refund: i64) -> void {
+  if (storage.mode == LINES) { return }
+  event(depth, ENTER, gas, manyOf<U256>(base.emptyBytes()), 0, bytesDigest(input, n) + bytesDigest(code, size), refund, 0, input)
+}
+
+/// The outermost exit also covers every log of the transaction.
+pub fn leave(depth: usize, status: i32, gas: i64, out: *const u8, n: usize, logs: *const u8, size: usize, refund: i64) -> void {
+  if (storage.mode == LINES) {
+    line(LEAVE, gas, depth, manyOf<U256>(base.emptyBytes()), 0, 0, refund)
+    return
+  }
+  var tail: u64 = ((depth == 0) ? bytesDigest(logs, size) : 0)
+  event(depth, LEAVE, gas, manyOf<U256>(base.emptyBytes()), 0, mix(bytesDigest(out, n) + @cast<u64>(status + 1), tail), refund, 0, out)
+}
+
+/// The corruption to apply after this execution of handler `h`, or 0.
+pub fn fault(h: u64, depth: usize) -> u32 {
+  var f = flight()
+  if (h != f.faultHandler || f.faultSeen == 0xffffffffffffffff) { return 0 }
+  f.faultSeen = f.faultSeen + 1
+  if (f.faultSeen != f.faultAt) { return 0 }
+  f.truthPc = f.current[depth]
+  f.truthDepth = depth
+  f.truthEvent = f.events
+  return f.faultKind
+}

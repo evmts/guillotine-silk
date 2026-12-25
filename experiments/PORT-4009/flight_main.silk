@@ -1,0 +1,343 @@
+//! flight: compare two execution strategies of one workload and name the first wrong instruction.
+//!
+//!   flight --workload W.json [--a 0] [--b 1] [--fault-kind K --fault-handler H --fault-nth N]
+//!   flight --workload W.json --bench N          paired timing of --b: plain, then recorded
+//!   flight --workload W.json --lines PATH --b T one line per shared event (the alternative)
+//!
+//! Strategies: 0 is Tier 0, 1 is forced Tier 1, 2 is adaptive. A fault corrupts only strategy b.
+//! Fault kinds: 1 result, 2 gas, 3 memory, 4 second stack word, 5 jump not taken.
+
+import base { J, mr, nn, rw, ww, cstrEq, manyOf, h_argc, h_argv, h_json_read, h_json_root, h_map, h_now_ns, h_alloc, h_sort_u64, emptyBytes }
+import base
+import word
+import json
+import state { World, newWorld, freeWorld, account }
+import state
+import analysis { initTables }
+import vm { initScratch, newFrame }
+import bench { setup, call }
+import fmt { Out, newOut, put, putU64, flush, parseInt }
+import flight { begin, tables, RECORD, WINDOW, SEGMENT, LINES }
+import flight
+
+extern fn h_trace_open(path: *const u8) -> i32
+
+struct Side {
+  tier: u32,
+  faulty: bool,
+  events: u64,
+  stride: u64,
+  used: usize,
+  gas: i64,
+  status: i32,
+  out: u64,
+  hash: u64,
+  prefix: *u64,
+  dense: *u64,
+  denseMem: *u64,
+  meta: *u64,
+  rows: *u64,
+  count: usize,
+}
+
+fn tierOf(n: i64) -> u32 {
+  return ((n == 0) ? state.TIER_FORCE0 : (n == 1) ? state.TIER_FORCE1 : state.TIER_ADAPTIVE)
+}
+
+/// One execution in a fresh world. Returns the nanoseconds spent in the call.
+fn run(observed: bool, root: *J, s: &mut Side, mode: u32) -> u64 {
+  var forkName = json.stringBytes(json.get(root, "hardfork"))
+  var fork: u32 = ((base.bytesEq(forkName, "CANCUN")) ? state.CANCUN : (base.bytesEq(forkName, "PRAGUE")) ? state.PRAGUE : state.OSAKA)
+  var world = newWorld(fork, s.tier)
+  var wh = world
+  var w = mr(&mut wh)
+  var f = newFrame(account(w, word.zero()))
+  setup(w, root, @cast<*World>(0), &mut f)
+  var limit = @cast<i64>(json.num(json.get(json.get(root, "tx"), "gas_limit")).a)
+  if (observed) {
+    tables(s.prefix, s.dense, s.denseMem, s.meta, s.rows)
+    begin(mode, s.faulty)
+  }
+  var start = unsafe { h_now_ns() }
+  var r = call(observed, w, &mut f, limit)
+  var took = unsafe { h_now_ns() } - start
+  s.status = r.status
+  s.gas = limit - r.gas
+  s.out = flight.bytesDigest(r.out.p, r.out.n)
+  if (observed) {
+    var t = flight.flight()
+    s.events = t.events
+    s.stride = t.stride
+    s.used = t.used
+    s.hash = t.hash
+    s.count = t.count
+  }
+  freeWorld(world)
+  return took
+}
+
+fn newSide(tier: u32) -> Side {
+  return Side { .tier = tier, .faulty = false, .events = 0, .stride = 0, .used = 0, .gas = 0, .status = 0, .out = 0, .hash = 0,
+    .prefix = words(4096), .dense = words(1), .denseMem = words(1), .meta = words(1), .rows = words(1), .count = 0 }
+}
+
+fn words(n: usize) -> *u64 { return manyOf<u64>(unsafe { h_map(n * 8) }) }
+
+fn min(a: u64, b: u64) -> u64 { return ((a < b) ? a : b) }
+
+fn max(a: u64, b: u64) -> u64 { return ((a > b) ? a : b) }
+
+/// Replays (lo, hi] of both sides with dense digests.
+fn window(root: *J, a: &mut Side, b: &mut Side, lo: u64, hi: u64, coarse: u64) -> void {
+  var t = flight.flight()
+  t.lo = lo
+  t.hi = hi
+  t.coarse = coarse
+  var n = @cast<usize>(hi - lo) + 1
+  a.dense = words(n)
+  b.dense = words(n)
+  a.denseMem = words(n + 4098)
+  b.denseMem = words(n + 4098)
+  a.meta = words(4 * n)
+  b.meta = words(4 * n)
+  _ = run(true, root, a, WINDOW)
+  _ = run(true, root, b, WINDOW)
+}
+
+fn firstDifference(a: *u64, b: *u64, n: usize) -> usize {
+  var i: usize = 0
+  while (i < n && rw(a, i) == rw(b, i)) { i = i + 1 }
+  return i
+}
+
+fn cell(s: &Side, i: usize, k: usize) -> u64 { return rw(s.rows, 8 * i + k) }
+
+fn number(o: &mut Out, key: []const u8, v: u64) -> void {
+  put(o, ",\"")
+  put(o, key)
+  put(o, "\":")
+  putU64(o, v)
+}
+
+/// Ground truth of an injected fault, for scoring only.
+fn truth(o: &mut Out, b: &Side) -> void {
+  var t = flight.flight()
+  if (!b.faulty) { return }
+  number(o, "fault_hits", t.faultSeen)
+  if (t.faultSeen >= t.faultAt && t.faultAt != 0) {
+    number(o, "truth_pc", @cast<u64>(t.truthPc))
+    number(o, "truth_depth", @cast<u64>(t.truthDepth + 1))
+    number(o, "truth_event", t.truthEvent)
+  }
+}
+
+/// Compares both sides and prints one JSON line. Returns 0 when they agree and 3 when not.
+fn compare(root: *J, a: &mut Side, b: &mut Side) -> i32 {
+  var o = newOut()
+  var began = unsafe { h_now_ns() }
+  _ = run(true, root, a, RECORD)
+  _ = run(true, root, b, RECORD)
+  var runs: u64 = 2
+  // Bring both prefix tables to the coarser stride.
+  var stride = max(a.stride, b.stride)
+  var ka = @cast<usize>(stride / a.stride)
+  var kb = @cast<usize>(stride / b.stride)
+  var shared = @cast<usize>(min(a.events, b.events) / stride)
+  var j: usize = 0
+  while (j < shared && rw(a.prefix, (j + 1) * ka - 1) == rw(b.prefix, (j + 1) * kb - 1)) { j = j + 1 }
+  var lo = @cast<u64>(j) * stride
+  var hi = min(lo + stride, max(a.events, b.events))
+  var storageBytes: u64 = 2 * 4096 * 8
+  if (a.events == b.events && a.hash == b.hash) { hi = lo }
+  var event: u64 = 0
+  if (hi > lo) {
+    window(root, a, b, lo, hi, stride)
+    runs = runs + 2
+    storageBytes = storageBytes + 2 * (6 * (hi - lo) + 4098) * 8
+    var n = @cast<usize>(hi - lo)
+    var at = firstDifference(a.dense, b.dense, n)
+    if (at < n) {
+      event = lo + @cast<u64>(at) + 1
+      // Wrong memory or a wrong deep stack word can stay out of reach for a long time. Look for
+      // the first event at which the full state differs, in the coarse digests first.
+      var c: usize = 1
+      while (c <= j && rw(a.denseMem, c) == rw(b.denseMem, c)) { c = c + 1 }
+      if (c <= j) {
+        lo = @cast<u64>(c - 1) * stride
+        hi = lo + stride
+        window(root, a, b, lo, hi, stride)
+        runs = runs + 2
+        storageBytes = storageBytes + 2 * (6 * (hi - lo) + 4098) * 8
+        n = @cast<usize>(hi - lo)
+      }
+      unsafe {
+        var early = firstDifference(a.denseMem + 4097, b.denseMem + 4097, n)
+        if (early < n) { event = min(event, lo + @cast<u64>(early) + 1) }
+      }
+    }
+  }
+  if (event == 0) {
+    var ok = a.gas == b.gas && a.status == b.status && a.out == b.out
+    put(&mut o, "{\"verdict\":\"")
+    if (ok) { put(&mut o, "same") } else { put(&mut o, "unlocated") }
+    put(&mut o, "\"")
+    number(&mut o, "events", a.events)
+    truth(&mut o, b)
+    number(&mut o, "runs", runs)
+    number(&mut o, "table_bytes", storageBytes)
+    number(&mut o, "ns", unsafe { h_now_ns() } - began)
+    put(&mut o, "}\n")
+    flush(&mut o, 1)
+    return ((ok) ? 0 : 4)
+  }
+  // Replay only the segment of the frame that ends at this event. `t.lo` is the window's start.
+  var t = flight.flight()
+  var m = 4 * @cast<usize>(event - t.lo - 1)
+  // One side can end before this event. The other side then knows the segment.
+  var from = ((a.events >= event) ? a.meta : b.meta)
+  var same = a.events >= event && b.events >= event && rw(a.meta, m + 2) == rw(b.meta, m + 2)
+  var gasDiffers = rw(a.meta, m + 3) != rw(b.meta, m + 3)
+  t.lo = rw(from, m)
+  t.hi = event
+  t.depth = @cast<usize>(rw(from, m + 1))
+  a.rows = words(8 * flight.DETAIL)
+  b.rows = words(8 * flight.DETAIL)
+  _ = run(true, root, a, SEGMENT)
+  _ = run(true, root, b, SEGMENT)
+  runs = runs + 2
+  // Code between two shared events of one frame is straight-line, so offsets only grow.
+  var i: usize = 0
+  var k: usize = 0
+  var why = "control"
+  while (i < b.count) {
+    while (k < a.count && cell(a, k, 0) < cell(b, i, 0)) { k = k + 1 }
+    if (k == a.count || cell(a, k, 0) != cell(b, i, 0)) { break }
+    var exact = cell(b, i, 1) == 115 || cell(b, i, 1) >= 1000
+    if (cell(a, k, 3) != cell(b, i, 3) || cell(a, k, 4) != cell(b, i, 4)) {
+      why = "stack"
+      break
+    }
+    if (cell(a, k, 5) != cell(b, i, 5) || cell(a, k, 6) != cell(b, i, 6)) {
+      why = "memory"
+      break
+    }
+    if (exact && cell(a, k, 2) != cell(b, i, 2)) {
+      why = "gas"
+      break
+    }
+    i = i + 1
+  }
+  if (i == b.count && same) {
+    why = ((gasDiffers) ? "gas" : "result")
+  }
+  var blame: usize = ((i == 0) ? 0 : i - 1)
+  // GAS only copies the counter, so a wrong result there is an earlier gas error in its block.
+  if (i < b.count && b.count != 0 && (cell(b, blame, 1) == 111 || cell(b, blame, 1) == 1090) && cell(a, k, 3) == cell(b, i, 3)) { why = "gas" }
+  // The offsets a gas error can come from: its whole block.
+  var first = blame
+  while (first > 0 && cell(b, first, 1) != 115) { first = first - 1 }
+  put(&mut o, "{\"verdict\":\"diverged\",\"why\":\"")
+  put(&mut o, why)
+  put(&mut o, "\"")
+  number(&mut o, "event", event)
+  number(&mut o, "events", a.events)
+  number(&mut o, "depth", @cast<u64>(t.depth + 1))
+  if (b.count != 0) {
+    number(&mut o, "pc", cell(b, blame, 0))
+    number(&mut o, "handler", cell(b, blame, 1))
+    number(&mut o, "block_pc", cell(b, first, 0))
+  }
+  number(&mut o, "start", t.lo)
+  truth(&mut o, b)
+  if (a.gas == b.gas && a.status == b.status && a.out == b.out) { put(&mut o, ",\"outcome\":\"same\"") } else { put(&mut o, ",\"outcome\":\"differs\"") }
+  number(&mut o, "runs", runs)
+  number(&mut o, "table_bytes", storageBytes + @cast<u64>(a.count + b.count) * 64)
+  number(&mut o, "ns", unsafe { h_now_ns() } - began)
+  put(&mut o, "}\n")
+  flush(&mut o, 1)
+  return 3
+}
+
+fn median(p: *u64, n: usize) -> u64 {
+  unsafe { h_sort_u64(p, n) }
+  return rw(p, n / 2)
+}
+
+/// Interleaved samples of an uninstrumented call and a recorded call for one strategy.
+fn timing(root: *J, s: &mut Side, n: usize) -> i32 {
+  var plain = words(n)
+  var recorded = words(n)
+  var i: usize = 0
+  while (i < n) {
+    ww(plain, i, run(false, root, s, RECORD))
+    ww(recorded, i, run(true, root, s, RECORD))
+    i = i + 1
+  }
+  var o = newOut()
+  put(&mut o, "{\"verdict\":\"timed\"")
+  number(&mut o, "tier", @cast<u64>(s.tier))
+  number(&mut o, "events", s.events)
+  number(&mut o, "plain_ns", median(plain, n))
+  number(&mut o, "recorded_ns", median(recorded, n))
+  put(&mut o, "}\n")
+  flush(&mut o, 1)
+  return 0
+}
+
+pub fn main() -> i32 {
+  initTables()
+  initScratch()
+  var path = emptyBytes()
+  var a = newSide(state.TIER_FORCE0)
+  var b = newSide(state.TIER_FORCE1)
+  var samples: i64 = 0
+  var lines = emptyBytes()
+  var wantLines = false
+  var t = flight.flight()
+  t.text = newOut()
+  var i: i32 = 1
+  while (i + 1 < unsafe { h_argc() }) {
+    var k = unsafe { h_argv(i) }
+    var v = unsafe { h_argv(i + 1) }
+    if (cstrEq(k, "--workload")) {
+      path = v
+    } else if (cstrEq(k, "--a")) {
+      a.tier = tierOf(parseInt(v))
+    } else if (cstrEq(k, "--b")) {
+      b.tier = tierOf(parseInt(v))
+    } else if (cstrEq(k, "--bench")) {
+      samples = parseInt(v)
+    } else if (cstrEq(k, "--lines")) {
+      lines = v
+      wantLines = true
+    } else if (cstrEq(k, "--fault-kind")) {
+      t.faultKind = @cast<u32>(parseInt(v))
+      b.faulty = true
+    } else if (cstrEq(k, "--fault-handler")) {
+      t.faultHandler = @cast<u64>(parseInt(v))
+    } else if (cstrEq(k, "--fault-nth")) {
+      t.faultAt = @cast<u64>(parseInt(v))
+    } else {
+      return 2
+    }
+    i = i + 2
+  }
+  var doc = unsafe { h_json_read(path) }
+  if (doc == 0) { return 2 }
+  var root = unsafe { h_json_root(nn(doc)) }
+  if (wantLines) {
+    t.fd = unsafe { h_trace_open(lines) }
+    if (t.fd < 0) { return 1 }
+    var took = run(true, root, &mut b, LINES)
+    flight.drain()
+    var o = newOut()
+    put(&mut o, "{\"verdict\":\"lines\"")
+    number(&mut o, "bytes", t.written)
+    number(&mut o, "ns", took)
+    put(&mut o, "}\n")
+    flush(&mut o, 2)
+    return 0
+  }
+  if (samples > 0) { return timing(root, &mut b, @cast<usize>(samples)) }
+  return compare(root, &mut a, &mut b)
+}
