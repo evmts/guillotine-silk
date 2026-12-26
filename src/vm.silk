@@ -336,6 +336,11 @@ pub fn invokeMode(observed: bool, w: &mut World, f: &mut Frame, target: U256, op
   var r = failed()
   var id: u32 = ((create) ? 0 : preId(w.fork, target))
   if (id != 0) {
+    // The historical RIPEMD-160 empty-account touch survives even an enclosing
+    // revert. Keep it outside the journal, solely for the EIP-161 sweep.
+    if (id == 3 && (op == 0xf1 || op == 0xfa) && !hasValue && w.fork >= state.SPURIOUS && isEmpty(a) && (a.flags & state.EXISTS) != 0) {
+      w.ripemdTouched = true
+    }
     if (observed) { observe.precompile(id) }
     r = precompile(w, id, f.input, f.inputLen, f.gas)
   } else {
@@ -345,7 +350,15 @@ pub fn invokeMode(observed: bool, w: &mut World, f: &mut Frame, target: U256, op
       var th: *Account = ((f.owner == 0) ? account(w, target) : nn(f.owner))
       var probe = th
       var first = mr(&mut probe)
-      if (isDelegated(w, first)) { th = account(w, delegate(first)) }
+      if (isDelegated(w, first)) {
+        var addr = delegate(first)
+        // A delegation to a precompile resolves to empty code, even if the
+        // state contains bytes at that address. Direct calls dispatch above.
+        if (preId(w.fork, addr) != 0) {
+          return CallResult { .status = 1, .gas = f.gas, .out = noBytes() }
+        }
+        th = account(w, addr)
+      }
       var t = mr(&mut th)
       f.code = t.code
       f.codeLen = t.codeLen

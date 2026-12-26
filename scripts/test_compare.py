@@ -124,9 +124,13 @@ class CompareTest(unittest.TestCase):
         self.assert_only_mismatch(self.compare(), ("warm", "w03"), "success,gas_used,output_hex")
 
     def test_an_invalid_runner_row_aborts_the_comparison(self):
-        # Every consensus field still agrees, so only the row's validity can reject it.
+        # A malformed row must abort, even for values like 1 == True.
         for binary in (self.zig, self.silk):
-            for field, value in (("status", "error"), ("engine", "revm"), ("mode", "warm")):
+            for field, value in (("status", "error"), ("engine", "revm"), ("mode", "warm"),
+                                 ("success", 1), ("gas_used", True), ("gas_used", 21001.0),
+                                 ("gas_used", 21001.5), ("gas_used", -1), ("gas_used", 1 << 64),
+                                 ("output_hex", []), ("output_hex", "0x1"), ("output_hex", "0xzz"),
+                                 ("workload", None)):
                 with self.subTest(runner=binary.name, field=field):
                     path = Path(f"{binary}.rows", "cold", "w01.json")
                     original = path.read_text()

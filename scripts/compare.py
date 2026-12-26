@@ -9,6 +9,7 @@ container; the baseline must return the same gas and output.
 import json
 import os
 from pathlib import Path
+import re
 import statistics
 import subprocess
 import sys
@@ -24,7 +25,13 @@ def run(binary, engine, path, mode):
             "--warmup", os.getenv("WARMUP", "2"), "--min-samples", samples,
             "--max-samples", samples, "--target-ms", "0"]
     row = json.loads(subprocess.check_output(args))
-    if row["engine"] != engine or row["mode"] != mode or row["status"] != "ok":
+    if (not isinstance(row, dict) or row.get("engine") != engine or row.get("mode") != mode
+            or row.get("status") != "ok"
+            or type(row.get("workload")) is not str or not row["workload"]
+            or type(row.get("success")) is not bool
+            or type(row.get("gas_used")) is not int or not 0 <= row["gas_used"] < 1 << 64
+            or type(row.get("output_hex")) is not str
+            or not re.fullmatch(r"0x(?:[0-9a-fA-F]{2})*", row["output_hex"])):
         raise ValueError(row)
     return row
 

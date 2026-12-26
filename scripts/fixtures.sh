@@ -22,9 +22,7 @@ case ${1:-} in
       fixtures.tar.gz 46bd48fb71a23da084218fe856fe442ab0c8d00c85c1c1aead0d2a965804fd24
     mkdir -p /tmp/eest
     tar -xzf fixtures.tar.gz -C /tmp/eest --no-anchored 'fixtures/state_tests'
-    count=$(find /tmp/eest/fixtures/state_tests -type f -name '*.json' | wc -l)
-    echo "EEST state-test files: $count"
-    [[ $count == 10693 ]]
+    # cf_run.sh checks the inventory after either extraction path.
     ;;
   bench)
     # Build the comparison runner and use its matching inputs from a single revision.

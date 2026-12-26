@@ -11,10 +11,81 @@ import state { World, newWorld, freeWorld, account, codeHash }
 import state
 import analysis { compile, MAX_SCHEDULED }
 import json
-import tx { initAccount, prepare, floorGas }
+import tx { initAccount, prepare, warmDelegation, floorGas }
 import observe
 import vm { Frame, CallResult, newFrame, invokeMode }
 import fmt { newOut, put, putEscaped, putU64, putHex, flush, parseInt }
+
+fn address(v: *J) -> bool {
+  if (!json.quantity(v)) { return false }
+  var x = json.num(v)
+  return word.eq(x, word.addr(x))
+}
+
+fn optionalNumber(v: *J) -> bool { return v == 0 || json.quantity(v) }
+
+fn validStorage(slots: *J) -> bool {
+  if (slots == 0) { return true }
+  var obj = json.kind(slots) == json.OBJECT
+  if (!obj && json.kind(slots) != json.ARRAY) { return false }
+  var ok = true
+  var it = json.iter(slots)
+  while (true) {
+    var key = @cast<*J>(0)
+    var v = json.next(it, &mut key)
+    if (v == 0) { break }
+    if (obj) {
+      if (!json.quantity(key) || !json.quantity(v)) { ok = false }
+    } else if (json.kind(v) != json.ARRAY || json.count(v) != 2 || !json.quantity(json.at(v, 0)) || !json.quantity(json.at(v, 1))) {
+      ok = false
+    }
+  }
+  return ok
+}
+
+/// Validate once, before both the reference execution and the timed samples.
+fn validWorkload(root: *J) -> bool {
+  var txn = json.get(root, "tx")
+  var block = json.get(root, "block")
+  var accounts = json.get(root, "accounts")
+  if (json.kind(txn) != json.OBJECT || json.kind(accounts) != json.ARRAY || json.kind(block) != json.OBJECT) { return false }
+  if (!address(json.get(txn, "caller")) || !address(json.get(txn, "to")) || !json.byteString(json.get(txn, "input"))) { return false }
+  var limit = json.get(txn, "gas_limit")
+  if (!json.quantity(limit) || word.gt(json.num(limit), word.from64(0x7fffffffffffffff))) { return false }
+  if (!optionalNumber(json.get(txn, "value")) || !optionalNumber(json.get(txn, "gas_price"))) { return false }
+  if (!optionalNumber(json.get(block, "chain_id")) || !optionalNumber(json.get(block, "timestamp")) || !optionalNumber(json.get(block, "number"))) { return false }
+  if (!optionalNumber(json.get(block, "gas_limit")) || !optionalNumber(json.get(block, "basefee")) || !optionalNumber(json.get(block, "prevrandao"))) { return false }
+  var coinbase = json.get(block, "coinbase")
+  if (coinbase != 0 && !address(coinbase)) { return false }
+  var i: usize = 0
+  while (i < json.count(accounts)) {
+    var a = json.at(accounts, i)
+    if (json.kind(a) != json.OBJECT || !address(json.get(a, "address")) || !optionalNumber(json.get(a, "balance"))) { return false }
+    var nonce = json.get(a, "nonce")
+    if (!optionalNumber(nonce) || !word.fits64(json.num(nonce))) { return false }
+    var code = json.get(a, "code")
+    if (code != 0 && !json.byteString(code)) { return false }
+    if (!validStorage(json.get(a, "storage"))) { return false }
+    i = i + 1
+  }
+  var list = json.get(txn, "access_list")
+  if (list != 0 && json.kind(list) != json.ARRAY) { return false }
+  i = 0
+  while (i < json.count(list)) {
+    var entry = json.at(list, i)
+    if (!address(json.get(entry, "address"))) { return false }
+    var keys = json.get(entry, "storageKeys")
+    if (keys == 0) { keys = json.get(entry, "storage_keys") }
+    if (keys != 0 && json.kind(keys) != json.ARRAY) { return false }
+    var j: usize = 0
+    while (j < json.count(keys)) {
+      if (!json.quantity(json.at(keys, j))) { return false }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  return true
+}
 
 /// Loads the workload's block, accounts and transaction into `w` and fills the top-level frame.
 /// With a cache world, accounts inherit its schedules and heat.
@@ -56,6 +127,7 @@ fn setup(w: &mut World, root: *J, cache: *World, f: &mut Frame) -> void {
   var data = json.hexBytes(&mut w.arena, json.get(txn, "input"))
   var limit = @cast<i64>(json.num(json.get(txn, "gas_limit")).a)
   var intrinsic = prepare(w, to, data, json.get(txn, "access_list"), false)
+  warmDelegation(w, to)
   f.me = account(w, to)
   f.caller = w.origin
   f.input = data.p
@@ -71,15 +143,14 @@ fn call(observed: bool, w: &mut World, f: &mut Frame, limit: i64) -> CallResult 
   var th = f.me
   var target = mr(&mut th).addr
   var input = Bytes { .p = f.input, .n = f.inputLen }
+  var floor: i64 = ((w.fork >= state.PRAGUE) ? floorGas(input) : 0)
+  if (limit < floor) { return CallResult { .status = 0, .gas = 0, .out = noBytes() } }
   var r = invokeMode(observed, w, f, target, 0xf1)
   var used = limit - r.gas
   var cap = used / 5
   var refunded: i64 = ((w.refund < cap) ? w.refund : cap)
   used = used - refunded
-  if (w.fork >= state.PRAGUE) {
-    var floor = floorGas(input)
-    if (floor > used) { used = floor }
-  }
+  if (floor > used) { used = floor }
   r.gas = limit - used
   return r
 }
@@ -169,7 +240,7 @@ pub fn benchMain() -> i32 {
   var root = unsafe { h_json_root(nn(doc)) }
   var name = json.stringBytes(json.get(root, "name"))
   var forkName = json.stringBytes(json.get(root, "hardfork"))
-  if (name.n == 0 || !json.has(json.get(root, "tx")) || !json.has(json.get(root, "accounts"))) { return 2 }
+  if (name.n == 0 || !validWorkload(root)) { return 2 }
   var fork = state.OSAKA
   if (bytesEq(forkName, "CANCUN")) {
     fork = state.CANCUN

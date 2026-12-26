@@ -9,6 +9,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+import step_diff
+
 COUNTER, REVERTER = "0x" + "10" * 20, "0x" + "20" * 20
 CALLS = 4
 # Slot 0 += 1, clear slot 2, call REVERTER in a loop, count the failed calls in slot 1, and
@@ -71,6 +73,102 @@ def check_bench(root):
         assert sum(s["opName"] == "REVERT" and s["depth"] == 2 for s in steps) == CALLS * want[0]
 
 
+def check_call_boundaries(root):
+    path = root / "call.json"
+    tx = {"caller": SENDER, "to": COUNTER, "input": "0x", "gas_limit": 21103}
+    work = {"name": "call", "hardfork": "PRAGUE", "block": {"chain_id": 1},
+            "accounts": [], "tx": tx}
+
+    def expect(success, used, output="0x"):
+        path.write_text(json.dumps(work))
+        for mode in ("cold", "warm"):
+            for tier in ("", "0", "1"):
+                args = ["--workload", path, "--mode", mode, "--warmup", 0,
+                        "--min-samples", 1, "--max-samples", 1, "--target-ms", 0]
+                for extra in ((), ("--trace", "-"), ("--trace-profile", "-")):
+                    code, stdout, err = run("bench", *args, *extra, GUILLOTINE_SILK_TIER=tier)
+                    assert (code, err) == (0, ""), (work, mode, tier, code, err)
+                    result = json.loads(stdout.splitlines()[-1])
+                    got = tuple(result[k] for k in ("success", "gas_used", "output_hex"))
+                    assert got == (success, used, output), (work, mode, tier, extra, got)
+                    assert 0 <= result["gas_used"] <= work["tx"]["gas_limit"]
+
+    for fork in ("PRAGUE", "OSAKA"):
+        work["hardfork"] = fork
+        # PUSH20 B, BALANCE, STOP. The destination's delegate is warm even without a list.
+        work["accounts"] = [{"address": COUNTER, "code": "0xef0100" + REVERTER[2:]},
+                            {"address": REVERTER, "code": "0x73" + REVERTER[2:] + "3100"}]
+        work["tx"] = tx.copy()
+        expect(True, 21103)
+        work["tx"].update(access_list=[{"address": REVERTER, "storage_keys": []}], gas_limit=23503)
+        expect(True, 23503)
+        identity = "0x" + "00" * 19 + "04"
+        work["accounts"] = [{"address": COUNTER, "code": "0xef0100" + identity[2:]}]
+        work["tx"] = tx | {"input": "0x00"}
+        expect(True, 21010)
+        work["accounts"].append({"address": identity, "code": "0xfe"})
+        expect(True, 21010)
+        work["tx"]["to"] = identity
+        expect(True, 21022, "0x00")
+        work["accounts"] = []
+        for limit in (21015, 21016, 21039, 21040):
+            work["tx"] = tx | {"input": "0x01", "gas_limit": limit}
+            expect(limit == 21040, limit)
+    work["hardfork"] = "CANCUN"
+    work["tx"]["gas_limit"] = 21016
+    expect(True, 21016)
+
+    # Distinguish transaction rejection from a malformed workload (exit 2).
+    for patch in ([{"accounts": {}}, {"accounts": [False]}, {"tx": []}, {"block": []},
+                   {"tx": tx | {"input": "0x123"}}, {"tx": tx | {"input": None}},
+                   {"tx": tx | {"access_list": {}}}, {"tx": tx | {"gas_limit": 1 << 63}},
+                   {"accounts": [{"address": COUNTER, "code": "0xzz"}]},
+                   {"accounts": [{"address": COUNTER, "code": "0x0"}]},
+                   {"accounts": [{"address": COUNTER, "storage": [[1]]}]}]
+                  + [{"tx": {k: v for k, v in tx.items() if k != missing}} for missing in tx]):
+        path.write_text(json.dumps(work | patch))
+        assert run("bench", "--workload", path, "--trace", "-")[:2] == (2, ""), patch
+
+
+def check_export(root):
+    # Observe CHAINID and EXTCODEHASH(CALLER) in the actual benchmark runner.
+    # A state-test call executes on chain one after incrementing the sender nonce.
+    path = root / "observable.json"
+    caller = {"address": SENDER, "nonce": 1, "balance": 0}
+    target = {"address": COUNTER, "code": "0x465f5260205ff3"}
+    work = {"name": "observable", "hardfork": "PRAGUE", "block": {"gas_limit": 50000},
+            "accounts": [caller, target],
+            "tx": {"caller": SENDER, "to": COUNTER, "input": "0x", "gas_limit": 50000}}
+
+    def observe(expected, exportable):
+        path.write_text(json.dumps(work))
+        code, stdout, err = run("bench", "--workload", path, "--trace", "-")
+        assert (code, err) == (0, ""), (work, code, err)
+        row = json.loads(stdout.splitlines()[-1])
+        assert row["success"] and row["output_hex"] == step_diff.word(expected), row
+        try:
+            test = step_diff.state_test(work)["observable"]
+        except step_diff.Unusable:
+            assert not exportable, work
+        else:
+            assert exportable and work["block"]["chain_id"] == 1
+            pre = test["pre"][SENDER]
+            assert step_diff.num(pre["nonce"]) + 1 == caller["nonce"]
+            assert step_diff.num(pre["balance"]) == caller["balance"]
+
+    observe(0, False)
+    for chain in (0, 1, 2):
+        work["block"]["chain_id"] = chain
+        observe(chain, chain == 1)
+    work["block"]["chain_id"] = 1
+    target["code"] = "0x333f5f5260205ff3"
+    empty_hash = "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+    for balance in (0, 100):
+        for nonce in (0, 1, 3):
+            caller.update(balance=balance, nonce=nonce)
+            observe(empty_hash if balance or nonce else 0, nonce > 0)
+
+
 def case(error, raw):
     return {"hash": EMPTY_ROOT, "logs": EMPTY_LOGS, "txbytes": raw, "expectException": error,
             "indexes": {"data": 0, "gas": 0, "value": 0}}
@@ -114,6 +212,17 @@ def check_eest(root):
         check(6)
 
     healthy()
+    check(6, "--expected-cases", 6)
+    assert run("eest", "--dir", root, "--filter")[0] == 2
+    assert run("eest", "--dir", root, "--tier", "0", "--tier", "1")[0] == 2
+    path.unlink()
+    check(3, "--expected-cases", 6, code=1, errors=["unexpected number of passing EEST cases"])
+    fewer = copy.deepcopy(good)
+    fewer["post"]["Osaka"].pop()
+    path.write_text(json.dumps({"alpha test": fewer}))
+    check(5, "--expected-cases", 6, code=1, errors=["unexpected number of passing EEST cases"])
+    check(2, "--filter", "alpha test")
+    healthy()
     check(3, "--filter", "beta")
     check(0, "--filter", "no such test", code=1)
     fault({"hash": EMPTY_LOGS}, state=0)
@@ -124,6 +233,40 @@ def check_eest(root):
     # Input the runner cannot use fails the run even when every executed case passes.
     path.write_text(json.dumps({"alpha": good | {"post": {"Atlantis": []}}}))
     check(3, code=1, errors=["unknown fork in fixture"])
+    for obj, why in [([], "invalid fixture root"), ({}, "invalid fixture root"),
+                     ({"alpha": None}, "invalid fixture post object"),
+                     ({"alpha": {}}, "invalid fixture post object"),
+                     ({"alpha": {"post": []}}, "invalid fixture post object"),
+                     ({"alpha": {"post": {"Osaka": None}}}, "invalid fork case array"),
+                     ({"alpha": {"post": {"Osaka": []}}}, "invalid fork case array"),
+                     ({"alpha": {"post": {"Osaka": [None]}}}, "invalid state-test case")]:
+        path.write_text(json.dumps(obj))
+        check(3, code=1, errors=[why])
+    path.write_text(json.dumps({"alpha": {"post": {"Amsterdam": None}}}))
+    check(3)
+
+    def unusable(change, why="invalid transaction selection"):
+        test = copy.deepcopy(good)
+        p = test["post"]["Osaka"][1]
+        test["post"] = {"Osaka": [p]}
+        change(test["transaction"], p["indexes"])
+        path.write_text(json.dumps({"alpha": test}))
+        check(3, code=1, errors=[f"{why}: Osaka alpha #0"])
+
+    for key in ("data", "gas", "value"):
+        unusable(lambda tx, indexes: indexes.pop(key))
+        for v in (1, -1, "0", False, 0.0):
+            unusable(lambda tx, indexes: indexes.update({key: v}))
+    for key in ("data", "gasLimit", "value"):
+        unusable(lambda tx, indexes: tx.update({key: {}}))
+        unusable(lambda tx, indexes: tx.update({key: [None]}))
+    for field, value in (("nonce", "0x8"), ("gasPrice", "0x1"), ("to", COUNTER),
+                         ("data", ["0x01"]), ("gasLimit", ["0x5207"]), ("value", ["0x0"])):
+        unusable(lambda tx, indexes: tx.update({field: value}), "txbytes disagree with transaction")
+    # Redundantly prefixing v=37 leaves the mathematical signature unchanged.
+    redundant = SIGNED.replace("0xf86c", "0xf86d").replace("8025a0", "808125a0")
+    break_case({"txbytes": redundant, "expectException": BAD_SIGNATURE})
+    check(6)
     path.write_text(json.dumps({"alpha": good})[:-1])
     code, text, err = run("eest", "--dir", root)
     assert code == 1 and "passed=3 failed=0" in text and err.startswith(f"{path}: "), (text, err)
@@ -136,7 +279,7 @@ def check_eest(root):
 
 
 if __name__ == "__main__":
-    for check in (check_bench, check_eest):
+    for check in (check_bench, check_call_boundaries, check_export, check_eest):
         with tempfile.TemporaryDirectory() as tmp:
             check(Path(tmp))
         print(check.__name__, "passed", flush=True)

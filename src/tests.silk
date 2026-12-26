@@ -9,6 +9,7 @@ import state { newWorld, freeWorld, account, slot }
 import state
 import analysis { initTables }
 import trie { stateRoot }
+import tx { blobFee, Cursor, item }
 import vm { initScratch, newFrame, invoke, createAddress, CallResult }
 import edge_tests
 
@@ -56,6 +57,71 @@ fn runAll(code: []const u8, out: &mut U256) -> CallResult {
   if (!word.eq(o0, o1) || !word.eq(o0, o2)) { base.fatal("tiers disagree on output") }
   *out = o0
   return r0
+}
+
+test "blobFeeUsesWideProductsAndSum" {
+  // Independently computed with unbounded integer term = term * excess // (d * i).
+  if (!word.eq(blobFee(state.CANCUN, word.zero()), word.from64(1))) { base.fatal("zero excess") }
+  if (!word.eq(blobFee(state.CANCUN, word.from64(3338477)), word.from64(2))) { base.fatal("one exponent") }
+  if (!word.eq(blobFee(state.PRAGUE, word.from64(10015432)), word.from64(7))) { base.fatal("two exponents") }
+  var cancun = limbs(0x1101930, 0x09d1c0190819c202, 0x17be6c14a0236c39, 0x42d77a79023acb3b)
+  var prague = limbs(0x14b1c6e, 0x1c10138373381c6e, 0x20b18c411b8aaaec, 0x1230f21f4f3b2954)
+  if (!word.eq(blobFee(state.CANCUN, word.from64(500039680)), cancun)) { base.fatal("Cancun fee") }
+  if (!word.eq(blobFee(state.PRAGUE, word.from64(751042560)), prague)) { base.fatal("Prague fee") }
+  var near = limbs(0xf9a49d477197e1e7, 0xe4f1cb0c16005f3e, 0x01a4919e067e9e12, 0xe3aed82b3edcf501)
+  if (!word.eq(blobFee(state.CANCUN, word.from64(592314368)), near)) { base.fatal("wide sum") }
+  if (!word.eq(blobFee(state.CANCUN, word.from64(592445440)), max())) { base.fatal("fee overflow") }
+  if (!word.eq(blobFee(state.PRAGUE, max()), max())) { base.fatal("excess overflow") }
+}
+
+fn checkRlpByte(encoded: []const u8, valid: bool, value: u8) -> void {
+  var c = Cursor { .p = ptrOf(encoded), .n = encoded.len }
+  var out = base.noBytes()
+  if (item(&mut c, &mut out, false) != valid) { base.fatal("noncanonical byte") }
+  if (valid && (out.n != 1 || base.rb(out.p, 0) != value || c.n != 0)) { base.fatal("RLP byte") }
+  if (!valid && c.n != encoded.len) { base.fatal("advanced on invalid RLP") }
+}
+
+test "canonicalSingleByteRlp" {
+  var a: [1]u8 = {1}
+  var b: [1]u8 = {0x7f}
+  var c: [2]u8 = {0x81, 1}
+  var d: [2]u8 = {0x81, 0x7f}
+  var e: [2]u8 = {0x81, 0x80}
+  checkRlpByte(a, true, 1)
+  checkRlpByte(b, true, 0x7f)
+  checkRlpByte(c, false, 1)
+  checkRlpByte(d, false, 0x7f)
+  checkRlpByte(e, true, 0x80)
+}
+
+test "failedRipemdTouchSurvivesParentRollback" {
+  setup()
+  var id: u64 = 2
+  while (id <= 3) {
+    var world = newWorld(state.SPURIOUS, state.TIER_ADAPTIVE)
+    var wh = world
+    var w = mr(&mut wh)
+    var empty = stateRoot(w)
+    var addr = word.from64(id)
+    var ah = account(w, addr)
+    var a = mr(&mut ah)
+    a.flags = state.EXISTS
+    var before = stateRoot(w)
+    if (word.eq(before, empty)) { base.fatal("missing empty account") }
+    var mark = w.undo
+    _ = state.warmAccount(w, a)
+    var f = newFrame(account(w, addr))
+    f.depth = 1
+    f.gas = 1
+    var r = invoke(w, &mut f, addr, 0xf1)
+    var expected = ((id == 3) ? empty : before)
+    if (r.status != 0 || !word.eq(stateRoot(w), expected)) { base.fatal("failed call sweep") }
+    state.revert(w, mark)
+    if (a.flags != state.EXISTS || !word.eq(stateRoot(w), expected)) { base.fatal("outer revert sweep") }
+    freeWorld(world)
+    id = id + 1
+  }
 }
 
 test "addCarriesAcrossLimbs" {

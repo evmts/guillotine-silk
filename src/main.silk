@@ -21,6 +21,6 @@ pub fn main() -> i32 {
     i = i + 1
   }
   err("usage: guillotine-silk --workload <path.json> --engine guillotine-silk --mode <cold|warm> [--warmup N] [--min-samples N] [--max-samples N] [--target-ms N] [--trace path|- | --trace-profile path|-]\n")
-  err("       guillotine-silk --dir <state_tests> [--threads N] [--filter text] [--tier adaptive|0|1]\n")
+  err("       guillotine-silk --dir <state_tests> [--threads N] [--filter text] [--tier adaptive|0|1] [--expected-cases N]\n")
   return 2
 }

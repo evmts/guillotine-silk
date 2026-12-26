@@ -20,6 +20,7 @@ import argparse
 from collections import Counter
 import ctypes
 from ctypes import byref, c_char_p, c_int, c_int64, c_size_t, c_void_p
+from functools import cache
 import hashlib
 from itertools import count
 import json
@@ -53,6 +54,7 @@ P256_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff
 P256_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
 
 
+@cache
 def load():
     # Without this the library's constructor re-executes the interpreter to raise the stack limit.
     os.environ["GUILLOTINE_SILK_STACK"] = "1"
@@ -69,34 +71,32 @@ def load():
     return lib
 
 
-LIB = load()
-
-
 def silk(fork, ident, data, gas):
     """(success, gas used, output) from the native library."""
     left, out, size = c_int64(gas), c_void_p(), c_size_t()
-    ok = LIB.h_precompile(FORKS[fork], ident, data, len(data), byref(left), byref(out), byref(size))
+    ok = load().h_precompile(FORKS[fork], ident, data, len(data), byref(left), byref(out), byref(size))
     return ok == 1, gas - left.value, ctypes.string_at(out, size.value)
 
 
 def field(path, *keys):
     """A string member of a workload file, read by the parser that the Silk runner uses."""
-    doc = LIB.h_json_read(os.fsencode(path))
+    lib = load()
+    doc = lib.h_json_read(os.fsencode(path))
     if not doc:
         raise ValueError(f"unreadable workload {path}")
     try:
-        value = LIB.h_json_root(doc)
+        value = lib.h_json_root(doc)
         for key in keys:
             raw = key.encode()
-            value = LIB.h_get(value, raw, len(raw))
+            value = lib.h_get(value, raw, len(raw))
             if not value:
                 raise ValueError(f"missing {key} in {path}")
-        if LIB.h_kind(value) != 1:
+        if lib.h_kind(value) != 1:
             raise ValueError(f"expected string at {keys} in {path}")
         size = c_size_t()
-        return ctypes.string_at(LIB.h_str(value, byref(size)), size.value).decode()
+        return ctypes.string_at(lib.h_str(value, byref(size)), size.value).decode()
     finally:
-        LIB.h_json_free(doc)
+        lib.h_json_free(doc)
 
 
 
@@ -348,7 +348,7 @@ def check_ecrecover(zig, valid):
                        ("zero-r", head + bytes(32) + s), ("zero-s", head + r + bytes(32)),
                        ("max-r", head + top + s), ("max-s", head + r + top)]:
         key = ctypes.create_string_buffer(64)
-        ok = LIB.h_ecrecover(data[:32], data[63] - 27, data[64:96], data[96:], key)
+        ok = load().h_ecrecover(data[:32], data[63] - 27, data[64:96], data[96:], key)
         want = bytes(12) + zig.keccak(key.raw)[12:] if ok else b""
         got = zig.call("OSAKA", 1, data, AMPLE)
         if got != (True, 3000, want):
@@ -369,6 +369,22 @@ def rejects(what, reason, call):
     raise ValueError(f"accepted {what}")
 
 
+def compare_case(fork, name, ident, data, want, zig, faults, native=silk):
+    first = ok, used, out = native(fork, ident, data, AMPLE)
+    if ok != (want is not False) or (isinstance(want, bytes) and out != want):
+        faults.append(f"{fork} {name}: silk {ok} {out.hex()}, required {want}")
+    for gas in (AMPLE, used, used - 1) if ok else (AMPLE,):
+        if gas < 0:
+            continue
+        a = first if gas == AMPLE else native(fork, ident, data, gas)
+        b = zig.call(fork, ident, data, gas)
+        if a != b:
+            faults.append(f"{fork} {name} gas {gas}: silk {a}, zig {b}")
+        if a[0] != (ok and gas >= used):
+            faults.append(f"{fork} {name} gas {gas}: fee {used} is not the boundary")
+        yield gas, a, b
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--peer", action="append", default=[], metavar="ENGINE=PATH")
@@ -387,18 +403,7 @@ def main():
         digest, tally, faults, ample = hashlib.sha256(), Counter(), [], {}
         for fork in CHANGES:
             for name, ident, data, want in cases(fork, seen):
-                first = ok, used, out = silk(fork, ident, data, AMPLE)
-                if want is not True and (out if ok else False) != want:
-                    faults.append(f"{fork} {name}: silk {ok} {out.hex()}, required {want}")
-                for gas in (AMPLE, used, used - 1) if ok else (AMPLE,):
-                    if gas < 0:
-                        continue
-                    a = first if gas == AMPLE else silk(fork, ident, data, gas)
-                    b = zig.call(fork, ident, data, gas)
-                    if a != b:
-                        faults.append(f"{fork} {name} gas {gas}: silk {a}, zig {b}")
-                    if a[0] != (ok and gas >= used):
-                        faults.append(f"{fork} {name} gas {gas}: fee {used} is not the boundary")
+                for gas, a, b in compare_case(fork, name, ident, data, want, zig, faults):
                     if gas == AMPLE:
                         ample[fork, name] = b
                     tally[fork, "ok" if a[0] else "failed"] += 1

@@ -10,6 +10,7 @@ pub const STRING: i32 = 1
 pub const UINT: i32 = 2
 pub const ARRAY: i32 = 3
 pub const OBJECT: i32 = 4
+pub const NULL_VALUE: i32 = 5
 
 /// The member `key` of an object, or null.
 pub fn get(v: *J, key: []const u8) -> *J {
@@ -19,10 +20,10 @@ pub fn get(v: *J, key: []const u8) -> *J {
 /// Is the value present (and not JSON null)?
 pub fn has(v: *J) -> bool {
   var k = unsafe { h_kind(v) }
-  return k != 0 && k != 5
+  return k != 0 && k != NULL_VALUE
 }
 
-/// The kind of a value: `STRING`, `UINT`, `ARRAY`, `OBJECT`, or 0.
+/// The kind of a value: `STRING`, `UINT`, `ARRAY`, `OBJECT`, `NULL_VALUE`, or 0.
 pub fn kind(v: *J) -> i32 { return unsafe { h_kind(v) } }
 
 /// The number of elements of an array or members of an object.
@@ -49,6 +50,33 @@ fn digit(c: u8) -> u64 {
 fn skipPrefix(s: Bytes) -> usize {
   if (s.n >= 2 && rb(s.p, 0) == 48 && (rb(s.p, 1) == 120 || rb(s.p, 1) == 88)) { return 2 }
   return 0
+}
+
+fn validDigits(s: Bytes, start: usize) -> bool {
+  var i = start
+  while (i < s.n) {
+    var c = rb(s.p, i)
+    if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70))) { return false }
+    i = i + 1
+  }
+  return true
+}
+
+/// Quantities can have odd digit counts. Never silently truncate a word.
+pub fn quantity(v: *J) -> bool {
+  if (kind(v) == UINT) { return true }
+  if (kind(v) != STRING) { return false }
+  var s = stringBytes(v)
+  var start = skipPrefix(s)
+  return s.n > start && s.n - start <= 64 && validDigits(s, start)
+}
+
+/// Code and calldata must consist of whole bytes.
+pub fn byteString(v: *J) -> bool {
+  if (kind(v) != STRING) { return false }
+  var s = stringBytes(v)
+  var start = skipPrefix(s)
+  return (s.n - start) % 2 == 0 && validDigits(s, start)
 }
 
 /// Parses hexadecimal text, with or without `0x`, as a word. Digits past 256 bits are dropped.

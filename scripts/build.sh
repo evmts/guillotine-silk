@@ -9,6 +9,9 @@ clang -shared -fPIC -O2 -Wl,-z,defs -Wno-deprecated-declarations \
   /opt/evm-deps/lib/{libckzg,libblst,libsecp256k1,libmcl,libyyjson}.a \
   -lcrypto -lgmp -lstdc++ -lpthread -lm -o build/libguillotine.so
 if [[ ${1:-} == test ]]; then
+  clang -I/opt/evm-deps/include scripts/test_host.c native/host.c /opt/evm-deps/lib/libyyjson.a \
+    -Wl,--wrap=ftw,--wrap=fork,--wrap=waitpid -lm -o build/test-host
+  ./build/test-host
   silk -fsyntax-only src/main.silk
   silk test --backend=llvm -O2
 fi

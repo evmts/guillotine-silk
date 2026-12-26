@@ -26,12 +26,19 @@ For a compiler-only check, run `NEED_DEPS=0 ./scripts/cf_run.sh 'silk -fsyntax-o
 The previous toolchain’s trace checks matched 90 profile outcomes against Zig and five complete opcode streams
 against the C peer, including nested calls and reverts.
 
-The EEST runner fails on any state-root, log-hash or exception mismatch, on a fixture it cannot
-parse, and on an empty selection. A negative control (warm `SLOAD` charged 101 gas in place of 100)
+The EEST runner fails on any state-root, log-hash or exception mismatch, unusable fixtures,
+invalid transaction selections, inconsistent signed fields, worker errors and empty selections.
+Both fixture sources must supply 10,693 JSON files. For each tier, `scripts/eest.sh` requires
+66,652 passes unless given a nonempty `--filter`. Use `TIERS="1"` to select just Tier 1.
+The standalone runner accepts `--expected-cases N` to check a custom suite.
+A negative control (warm `SLOAD` charged 101 gas in place of 100)
 fails 1,619 cases, so a pass is evidence.
 
 ```sh
 ./scripts/check.sh    # syntax check, unit tests, release build
+./scripts/cf_run.sh './scripts/build.sh && python3 scripts/check_cli.py'
+python3 -m unittest discover -s scripts -p 'test_*.py'
+node --test scripts/test_r2_put.mjs
 ./scripts/eest.sh     # all 66,652 cases in adaptive, Tier 0 and Tier 1 modes
 ./scripts/bench.sh    # 45 workloads, cold and warm, against the Zig reference runner
 NEED_BENCH=1 ./scripts/cf_run.sh './scripts/build.sh && python3 scripts/check_precompiles.py'
@@ -141,6 +148,11 @@ keeps the schedules of the reference run, as a node keeps analysed code between 
 as `build/guillotine-silk-bench` and `build/guillotine-silk-eest`, and the arguments select the
 tool. `GUILLOTINE_SILK_TIER=0` or `1` forces a tier in the benchmark runner.
 
+Workloads require a block object, an accounts array and a transaction object containing
+`caller`, `to`, `gas_limit` and `input`. Code and input must encode whole bytes. Quantities
+can use odd numbers of hex digits. Invalid input exits with status 2. A call below intrinsic
+gas or the applicable calldata floor reports `success=false` and consumes its limit.
+
 ### Tracing
 
 Append `--trace <path|->` for one Tier 0 execution with a pre-op NDJSON record per instruction
@@ -177,7 +189,11 @@ Both reference tools report a root mismatch after the trace, because the exporte
 expected roots. The exit status is 0 if the traces agree, 1 if they diverge and 2 if an input is
 truncated or unusable. Every step compares `pc`, `op`, `gas`, `depth`, `memSize` and the stack;
 the end compares success, output and gas. A workload that a reference EVM would reject, such as
-one above the Osaka transaction gas cap, is refused at export.
+one above the Osaka transaction gas cap, is refused at export. Supply an explicit chain ID of
+one and a sender account with a positive nonce below the uint64 maximum. Export subtracts one
+from that nonce so the state-test increment restores the benchmark's execution-time value.
+When comparing a direct precompile call with go-ethereum, pass `--workload` so the tool can
+derive transaction gas without an initial opcode record.
 
 ## Limits
 

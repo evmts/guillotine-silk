@@ -286,6 +286,26 @@ fn div128(hi0: u64, lo: u64, d0: u64) -> QR {
   return QR { .q = wadd(shl(q1, 32), q0), .r = rem }
 }
 
+/// In-place floor(x * factor / divisor) for a five-limb product and a nonzero divisor.
+pub fn scale320(x: &mut [5]u64, factor: u64, divisor: u64) -> void {
+  var carry: u64 = 0
+  var i: usize = 0
+  while (i < 5) {
+    var low = wmul(x[i], factor)
+    var sum = wadd(low, carry)
+    carry = hi(x[i], factor) + b2u(sum < low)
+    x[i] = sum
+    i = i + 1
+  }
+  // Include any sixth product limb in the division. The quotient must fit.
+  while (i > 0) {
+    i = i - 1
+    var step = div128(carry, x[i], divisor)
+    x[i] = step.q
+    carry = step.r
+  }
+}
+
 /// The reciprocal of a normalized divisor by one 128-by-64 division. Slow; `reciprocal` must
 /// agree with it, and the unit tests check that.
 pub fn reciprocalByDivision(d: u64) -> u64 { return div128(~d, ALL, d).q }
