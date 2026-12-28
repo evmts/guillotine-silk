@@ -185,3 +185,15 @@ one above the Osaka transaction gas cap, is refused at export.
   once to raise the stack limit to 1 GiB for 1,025-deep call chains.
 - The EEST runner parallelises with forked worker processes, not threads.
 - [SILK_BUGS.md](SILK_BUGS.md) records compiler limitations by toolchain version.
+
+## Checking documented behavior
+
+The [jump tests](src/tests.silk) check that a `0x5b` byte inside PUSH data is not a valid jump destination. The [call tests](src/edge_tests.silk) compare a successful child call with REVERT and INVALID. A failed child leaves no log or refund from its attempted writes.
+
+Run the selected checks in a Cloudflare Container from the repository root.
+
+```sh
+./scripts/check.sh
+```
+
+Update this page in the same change as a [linked test](.smithers/doc-tests.json). The [Smithers check](https://github.com/smithersai/action/blob/201f5da6e2334d60b13ad220f33c391a5403cbab/docs/impact.md) on GitHub checks that dependency. Compilation and test execution stay in Cloudflare.

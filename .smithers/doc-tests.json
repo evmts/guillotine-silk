@@ -1,0 +1,6 @@
+{
+  "README.md": [
+    "src/tests.silk",
+    "src/edge_tests.silk"
+  ]
+}
