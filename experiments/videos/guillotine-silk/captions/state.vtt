@@ -1,0 +1,73 @@
+WEBVTT - guillotine-silk: state of the project
+
+1
+00:00:00.000 --> 00:00:05.533
+guillotine-silk is an Ethereum Virtual Machine written in Silk, a systems language.
+
+2
+00:00:05.533 --> 00:00:10.700
+The README is plain about its purpose: a testbed for the official Zig engine.
+
+3
+00:00:10.700 --> 00:00:15.333
+We read five Guillotine implementations: Zig, C, Swift, Go and Silk.
+
+4
+00:00:15.333 --> 00:00:19.833
+Each reports the same score: all 66,652 Ethereum state tests pass.
+
+5
+00:00:19.833 --> 00:00:24.033
+The Silk port reports that pass in all three execution modes.
+
+6
+00:00:24.033 --> 00:00:27.933
+As a control, one wrong gas unit makes 1,619 cases fail.
+
+7
+00:00:27.933 --> 00:00:32.433
+We recomputed the averages against Zig from the published timings.
+
+8
+00:00:32.433 --> 00:00:36.800
+Cold results edge ahead. Warm results trail, by 1 to 13 percent.
+
+9
+00:00:36.800 --> 00:00:40.867
+In about 19 days the source grew from 5,172 to 6,567 lines.
+
+10
+00:00:40.867 --> 00:00:43.467
+Unit tests rose from 17 to 24.
+
+11
+00:00:43.467 --> 00:00:47.667
+Adoption is another matter. The Silk port has no npm package.
+
+12
+00:00:47.667 --> 00:00:52.900
+The Zig engine's package had 560 downloads last month. EthereumJS had 247,921.
+
+13
+00:00:52.900 --> 00:00:57.633
+Stars, forks and issues were not readable here, so we give no numbers.
+
+14
+00:00:57.633 --> 00:01:01.300
+Every build and test runs in a Cloudflare container.
+
+15
+00:01:01.300 --> 00:01:05.967
+That needs a cfbox login, so forking is open but rerunning is harder.
+
+16
+00:01:05.967 --> 00:01:10.600
+Revm's README names clients and developer tools that already use it.
+
+17
+00:01:10.600 --> 00:01:14.300
+evmone and Zig Guillotine offer embedding interfaces.
+
+18
+00:01:14.300 --> 00:01:18.867
+guillotine-silk offers two runners, and lessons for the Zig engine.

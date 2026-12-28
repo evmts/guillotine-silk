@@ -1,0 +1,7 @@
+{
+  "observed": "2026-12-25",
+  "source": "https://registry.npmjs.org/-/v1/search?text=guillotine%20evm&size=10",
+  "field": "objects[].downloads.monthly",
+  "monthly": [["@ethereumjs/evm", 247921], ["@tevm/guillotine-mini", 648], ["@tevm/guillotine", 560]],
+  "guillotine-silk": "HTTP 404 from https://registry.npmjs.org/guillotine-silk"
+}

@@ -1,0 +1,57 @@
+WEBVTT - guillotine-silk: how a loop changes tier
+
+1
+00:00:00.000 --> 00:00:04.933
+Here is a 21-byte loop. We follow it through guillotine-silk's two tiers.
+
+2
+00:00:04.933 --> 00:00:10.533
+benchMain loads the file, prepare charges 21,000 gas, and invokeMode finds the code.
+
+3
+00:00:10.533 --> 00:00:15.633
+execute picks a tier. New code starts in runT0, and hot code moves to runT1.
+
+4
+00:00:15.633 --> 00:00:20.500
+Before the first jump back, Tier 0 proves that byte 2 is an instruction.
+
+5
+00:00:20.500 --> 00:00:23.800
+No PUSH before it has enough data to cover it.
+
+6
+00:00:23.800 --> 00:00:28.733
+Each arrival at the JUMPDEST is counted. The first two only update a tag.
+
+7
+00:00:28.733 --> 00:00:33.233
+The third compiles the loop, before that visit is charged any gas.
+
+8
+00:00:33.233 --> 00:00:37.667
+One pass fuses pairs of opcodes. Eight opcodes become five items.
+
+9
+00:00:37.667 --> 00:00:42.167
+BEGIN checks the stack and charges the block's 29 gas in one step.
+
+10
+00:00:42.167 --> 00:00:46.000
+Tier 1 runs the other 98 iterations from that schedule.
+
+11
+00:00:46.000 --> 00:00:51.033
+RETURN leaves through slowOp. An independent EVM gives this gas and output.
+
+12
+00:00:51.033 --> 00:00:56.367
+Our model of the source counts 806 dispatches in Tier 0, but 512 with promotion.
+
+13
+00:00:56.367 --> 00:01:01.900
+The project's profiles show the same pattern: fibonacci falls from 18,018 to 6,015.
+
+14
+00:01:01.900 --> 00:01:06.767
+Fewer dispatches is not the whole story: Zig still wins loop_arithmetic.

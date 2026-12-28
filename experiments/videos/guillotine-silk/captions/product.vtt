@@ -1,0 +1,57 @@
+WEBVTT - guillotine-silk: run one contract and check the answer
+
+1
+00:00:00.000 --> 00:00:04.200
+Let's take one small contract from input to a checked answer.
+
+2
+00:00:04.200 --> 00:00:08.767
+The contract is 16 bytes. It stores 42 in slot 1 and reads it back.
+
+3
+00:00:08.767 --> 00:00:11.867
+Then it copies 42 to memory and returns it.
+
+4
+00:00:11.867 --> 00:00:17.867
+Wrap it in a workload file: a hardfork, a transaction, and the account that holds the code.
+
+5
+00:00:17.867 --> 00:00:22.800
+With cfbox signed in, check.sh runs the type check, unit tests and build.
+
+6
+00:00:22.800 --> 00:00:27.000
+Then build again and point the benchmark runner at your file.
+
+7
+00:00:27.000 --> 00:00:30.967
+It prints one line of JSON. Timings vary from run to run.
+
+8
+00:00:30.967 --> 00:00:35.100
+Check these three instead: success, gas_used and output_hex.
+
+9
+00:00:35.100 --> 00:00:40.567
+The gas adds up: 21,000 to start, 22,100 to fill a new slot, and 124 for the rest.
+
+10
+00:00:40.567 --> 00:00:44.900
+Now lower the gas limit to 43,000 and the call runs out of gas.
+
+11
+00:00:44.900 --> 00:00:49.567
+status still says ok, so read success to know if the contract worked.
+
+12
+00:00:49.567 --> 00:00:54.133
+We could not run the Silk build here, so these are expected values.
+
+13
+00:00:54.133 --> 00:00:58.267
+A separate EVM ran both cases and returned the same results.
+
+14
+00:00:58.267 --> 00:01:01.800
+The project's own unit test also expects this gas.

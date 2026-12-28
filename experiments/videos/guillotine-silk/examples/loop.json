@@ -1,0 +1,21 @@
+{
+  "name": "loop",
+  "hardfork": "OSAKA",
+  "block": {
+    "chain_id": 1, "number": 1, "timestamp": 1, "gas_limit": 30000000,
+    "coinbase": "0x000000000000000000000000000000000000c0de",
+    "basefee": 0, "prevrandao": 0
+  },
+  "tx": {
+    "caller": "0x0000000000000000000000000000000000002000",
+    "to": "0x0000000000000000000000000000000000001000",
+    "gas_limit": 1000000, "gas_price": 0, "value": 0, "input": "0x"
+  },
+  "accounts": [
+    {
+      "address": "0x0000000000000000000000000000000000001000",
+      "nonce": 1, "balance": 0, "storage": {},
+      "code": "0x60005b6001018060641160025760005260206000f3"
+    }
+  ]
+}
