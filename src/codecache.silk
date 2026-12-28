@@ -1,0 +1,140 @@
+//! An opt-in cache of Tier 1 schedules that outlives a transaction. One cache serves one thread.
+//!
+//! The key is code hash, code length and fork, never the address. A schedule enters when it first
+//! needs tables, and lives in the cache's arena. Only `attach` flushes, and only with no world
+//! attached. A refused contract keeps its schedule in the world's arena.
+
+import base { mr, nn, h_getenv }
+import base
+import word
+import state { Account, CodeCache, Schedule, World, clearArena, codeHash }
+import analysis { materialize, reserve }
+import fmt { newOut, put, putU64, flush, parseInt }
+
+struct Global {
+  cache: *CodeCache,
+  ready: bool,
+}
+
+static globalStorage: Global
+fn global() -> *Global { return &mut globalStorage }
+
+/// Holds at most `limit` bytes of chunks.
+pub fn newCache(limit: usize) -> *CodeCache {
+  var made = base.make<CodeCache>()
+  var ch = made
+  mr(&mut ch).limit = limit
+  return made
+}
+
+/// The process's cache, sized in MiB by `GUILLOTINE_SILK_CODE_CACHE`. Null when unset or 0.
+pub fn shared() -> *CodeCache {
+  var gh = global()
+  var g = mr(&mut gh)
+  if (!g.ready) {
+    g.ready = true
+    var text = unsafe { h_getenv(base.ptrOf("GUILLOTINE_SILK_CODE_CACHE\0")) }
+    if (text != 0) {
+      var mib = parseInt(text)
+      if (mib < 0 || mib > 4096) { base.fatal("GUILLOTINE_SILK_CODE_CACHE must be 0 to 4096 MiB") }
+      if (mib > 0) { g.cache = newCache(@cast<usize>(mib) * 1048576) }
+    }
+  }
+  return g.cache
+}
+
+/// Lends a cache, or null, to a new world before it runs code. `freeWorld` detaches it.
+pub fn attach(w: &mut World, cache: *CodeCache) -> void {
+  if (cache == 0 || w.cache != 0) { return }
+  var ch = nn(cache)
+  var c = mr(&mut ch)
+  if (c.full && c.live == 0) {
+    clearArena(&mut c.arena)
+    var i: usize = 0
+    while (i < 4096) {
+      c.buckets[i] = @cast<*Schedule>(0)
+      i = i + 1
+    }
+    c.full = false
+    c.flushes = c.flushes + 1
+  }
+  c.live = c.live + 1
+  w.cache = cache
+}
+
+fn find(c: &mut CodeCache, a: &mut Account, fork: u32) -> *Schedule {
+  var hash = codeHash(a)
+  var cur = c.buckets[@cast<usize>(hash.a & 4095)]
+  while (cur != 0) {
+    var sh = nn(cur)
+    var s = mr(&mut sh)
+    if (s.fork == fork && s.codeLen == a.codeLen && word.eq(s.codeHash, hash)) { break }
+    cur = s.next
+  }
+  return cur
+}
+
+/// Starts an account new to this world on its cached schedule, already hot.
+pub fn recall(w: &mut World, a: &mut Account) -> void {
+  var ch = nn(w.cache)
+  var c = mr(&mut ch)
+  var found = find(c, a, w.fork)
+  if (found == 0) {
+    c.misses = c.misses + 1
+    return
+  }
+  c.hits = c.hits + 1
+  a.schedule = found
+  a.heat = 2
+}
+
+/// Moves an account from `sparse` to a cached schedule with tables, or returns null.
+pub fn admit(w: &mut World, a: &mut Account, sparse: &Schedule) -> *Schedule {
+  var ch = nn(w.cache)
+  var c = mr(&mut ch)
+  var found = find(c, a, w.fork)
+  if (found == 0) {
+    // Under 28 bytes per code byte plus 1 KiB, at most quadrupled by chunk sizes, plus one chunk.
+    var cost = 4 * (28 * a.codeLen + 1024) + 65536
+    if (c.arena.bytes + cost > c.limit) {
+      c.refused = c.refused + 1
+      // Code that an empty cache cannot hold must not evict the rest.
+      if (cost <= c.limit) { c.full = true }
+      return found
+    }
+    var made = reserve(&mut c.arena, w.fork)
+    var sh = made
+    var s = mr(&mut sh)
+    s.visits = sparse.visits
+    materialize(&mut c.arena, s, a.codeLen)
+    s.codeHash = codeHash(a)
+    s.codeLen = a.codeLen
+    var bucket = @cast<usize>(s.codeHash.a & 4095)
+    s.next = c.buckets[bucket]
+    c.buckets[bucket] = made
+    found = made
+  }
+  a.schedule = found
+  return found
+}
+
+/// Writes the counters to standard error.
+pub fn report() -> void {
+  var cache = shared()
+  if (cache == 0) { return }
+  var ch = nn(cache)
+  var c = mr(&mut ch)
+  var o = newOut()
+  put(&mut o, "code cache: hits=")
+  putU64(&mut o, c.hits)
+  put(&mut o, " misses=")
+  putU64(&mut o, c.misses)
+  put(&mut o, " refused=")
+  putU64(&mut o, c.refused)
+  put(&mut o, " flushes=")
+  putU64(&mut o, c.flushes)
+  put(&mut o, " bytes=")
+  putU64(&mut o, @cast<u64>(c.arena.bytes))
+  put(&mut o, "\n")
+  flush(&mut o, 2)
+}

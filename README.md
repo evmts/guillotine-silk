@@ -199,6 +199,11 @@ from that nonce so the state-test increment restores the benchmark's execution-t
 When comparing a direct precompile call with go-ethereum, pass `--workload` so the tool can
 derive transaction gas without an initial opcode record.
 
+### Code cache
+
+`GUILLOTINE_SILK_CODE_CACHE=<MiB>` keeps Tier 1 schedules across worlds in one process, such as
+EEST cases and `--mode cold` samples. It is off by default. See [src/codecache.silk](src/codecache.silk).
+
 ## Limits
 
 - The executable targets Linux x86-64 in the project container. The host shim re-executes itself
