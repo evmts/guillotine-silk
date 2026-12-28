@@ -46,6 +46,40 @@ def word(v):
     return f"0x{num(v):064x}"
 
 
+def byte_string(value):
+    if not isinstance(value, str):
+        raise Unusable("expected hexadecimal bytes")
+    digits = value[2:] if value[:2].lower() == "0x" else value
+    if any(c not in "0123456789abcdefABCDEF" for c in digits) or len(digits) % 2:
+        raise Unusable("expected hexadecimal bytes")
+    return bytes.fromhex(digits)
+
+
+def call_costs(work):
+    """Return intrinsic gas and the independent EIP-7623 floor for a benchmark call."""
+    tx, fork = work["tx"], work["hardfork"]
+    if fork not in FORKS or tx.get("to") in (None, "", "0x") or "input" not in tx:
+        raise Unusable("cannot determine call gas from workload")
+    data = byte_string(tx["input"])
+    tokens = len(data) + 3 * (len(data) - data.count(0))
+    intrinsic = 21000 + 4 * tokens
+    entries = tx.get("access_list", [])
+    if not isinstance(entries, list):
+        raise Unusable("invalid access list")
+    for entry in entries:
+        if not isinstance(entry, dict) or "address" not in entry:
+            raise Unusable("invalid access list entry")
+        keys = entry.get("storageKeys", entry.get("storage_keys", []))
+        if not isinstance(keys, list):
+            raise Unusable("invalid access list storage keys")
+        intrinsic += 2400 + 1900 * len(keys)
+    return intrinsic, 0 if fork == "CANCUN" else 21000 + 10 * tokens
+
+
+def delegated(fork, code):
+    return fork in ("PRAGUE", "OSAKA") and len(code) == 23 and code.startswith(b"\xef\x01\x00")
+
+
 # ---- export ----
 
 def state_test(work):
@@ -55,7 +89,7 @@ def state_test(work):
     tx, block, fork = work["tx"], work["block"], work.get("hardfork")
     if fork not in FORKS:
         raise Unusable(f"unsupported hardfork {fork!r}")
-    if num(block.get("chain_id", 1)) != 1:
+    if num(block.get("chain_id", 0)) != 1:
         raise Unusable("state tests run on chain id 1")
     limit, price, value = (num(tx.get(k, 0)) for k in ("gas_limit", "gas_price", "value"))
     # The benchmark runner skips these checks. A reference EVM applies them and never starts.
@@ -65,8 +99,15 @@ def state_test(work):
         raise Unusable("contract creation cannot be exported as a call")
     if not 0 < limit <= num(block.get("gas_limit", 0)):
         raise Unusable("invalid transaction or block gas limit")
-    if price < num(block.get("basefee", 0)):
+    if price < 0 or price < num(block.get("basefee", 0)):
         raise Unusable("gas price is below the base fee")
+    if not 0 <= value < 1 << 256:
+        raise Unusable("invalid call value")
+    intrinsic, floor = call_costs(work)
+    if limit < intrinsic:
+        raise Unusable("gas limit is below intrinsic gas")
+    if limit < floor:
+        raise Unusable("gas limit is below the calldata floor")
 
     pre = {}
     for a in work["accounts"]:
@@ -75,16 +116,30 @@ def state_test(work):
         pre[f"0x{num(a['address']):040x}"] = {
             "nonce": hex(num(a.get("nonce", 0))),
             "balance": hex(num(a.get("balance", 0))),
-            "code": a.get("code") or "0x",
+            "code": "0x" + byte_string(a.get("code", "0x")).hex(),
             "storage": {word(k): word(v) for k, v in pairs},
         }
     caller = f"0x{num(tx['caller']):040x}"
     sender = pre.setdefault(caller, {"nonce": "0x0", "balance": "0x0", "code": "0x", "storage": {}})
+    nonce = num(sender["nonce"])
+    if nonce < 0 or nonce >= (1 << 64) - 1:
+        raise Unusable("sender nonce is outside the transaction range")
+    code = byte_string(sender["code"])
+    if code and not delegated(fork, code):
+        raise Unusable("sender code is prohibited on this fork")
     if num(sender["balance"]) < value:
         raise Unusable("the caller cannot pay the call value")
+    # State-test execution increments the nonce before entering the frame. In
+    # particular, changing 0 to 1 can change EXTCODEHASH or CREATE behavior.
+    if nonce == 0:
+        raise Unusable("cannot preserve a zero execution-time sender nonce")
+    sender["nonce"] = hex(nonce - 1)
     # A reference EVM buys gas before the first step and the benchmark runner does not. Prepay it
     # so that BALANCE of the caller reads the same in both.
-    sender["balance"] = hex(num(sender["balance"]) + limit * price)
+    prepaid = num(sender["balance"]) + limit * price
+    if not 0 <= prepaid < 1 << 256:
+        raise Unusable("prepaid sender balance exceeds the state-test range")
+    sender["balance"] = hex(prepaid)
 
     zero = word(0)
     out = {
@@ -96,7 +151,7 @@ def state_test(work):
         "gasPrice": hex(price),
         "gasLimit": [hex(limit)],
         "value": [hex(value)],
-        "data": [tx.get("input") or "0x"],
+        "data": ["0x" + byte_string(tx["input"]).hex()],
     }
     if tx.get("access_list"):
         out["accessLists"] = [[
@@ -130,6 +185,7 @@ class Trace:
     def __init__(self, name, lines):
         self.name, self.lines = name, lines
         self.steps, self.end = 0, None
+        self.dialect = None
 
     def __iter__(self):
         last, closed = None, False
@@ -142,6 +198,10 @@ class Trace:
                 if "pc" in row:
                     if closed:
                         raise Unusable(f"{self.name}: line {n}: more than one transaction")
+                    dialect = "silk" if "tier" in row else "eip3155"
+                    if self.dialect and self.dialect != dialect:
+                        raise Unusable(f"{self.name}: line {n}: mixed trace formats")
+                    self.dialect = dialect
                     step = {k: num(row[k]) for k in FIELDS[:-1]}
                     step["stack"] = [num(v) for v in row["stack"]]
                     step["refund"] = num(row.get("refund", 0))
@@ -150,6 +210,8 @@ class Trace:
                     last, self.end = step, None
                     yield step
                 elif "summary" in row or "output" in row:
+                    if "summary" in row:
+                        self.dialect = "silk"
                     # go-ethereum also prints one of these for each failed inner call. The
                     # transaction's own always follows a step of the outermost frame.
                     if "summary" in row or not last or last["depth"] == 1:
@@ -184,23 +246,39 @@ def net_gas(end, start, work):
     """Transaction gas from an execution-only figure: intrinsic gas, refund cap, EIP-7623."""
     if "net" in end:
         return end["net"]
-    if not work or start is None:
+    if work is None:
         return None
-    tx = work["tx"]
-    used = num(tx["gas_limit"]) - start + end["spent"]
+    intrinsic, floor = call_costs(work)
+    limit = num(work["tx"]["gas_limit"])
+    if limit < max(intrinsic, floor):
+        raise Unusable("workload cannot pay the call gas charges")
+    used = (intrinsic if start is None else limit - start) + end["spent"]
     if end["success"]:
         used -= min(end["refund"], used // 5)
-    if work["hardfork"] != "CANCUN":
-        data = bytes.fromhex((tx.get("input") or "0x").removeprefix("0x"))
-        used = max(used, 21000 + 10 * (4 * len(data) - 3 * data.count(0)))
-    return used
+    return max(used, floor)
 
 
-def implicit_stop(step, other, before):
+def implicit_stop(trace, peer, step, other, before, work):
     """--trace has no record when execution runs off the end of the code; EIP-3155 tools print
     a STOP there. True if `step` is that record and `other` has already left the frame."""
+    if trace.dialect != "eip3155" or peer.dialect != "silk":
+        return False
     if not step or step["op"] != 0 or (other and other["depth"] >= step["depth"]):
         return False
+    target = None
+    if work and step["depth"] == 1:
+        target = num(work["tx"]["to"])
+    elif work:
+        parent = before.get(step["depth"] - 1)
+        if parent and parent["op"] in (0xF1, 0xF2, 0xF4, 0xFA) and len(parent["stack"]) >= 2:
+            target = parent["stack"][-2] & ((1 << 160) - 1)
+    if target is not None:
+        codes = {num(a["address"]): a.get("code", "0x") for a in work["accounts"]}
+        code = byte_string(codes.get(target, "0x"))
+        if delegated(work["hardfork"], code):
+            code = byte_string(codes.get(int.from_bytes(code[3:], "big"), "0x"))
+        if step["pc"] < len(code):
+            return False  # The STOP lies inside the actual bytecode.
     prev = before.get(step["depth"])
     if not prev:  # revm also prints one for a creation with empty init code
         outer = before.get(step["depth"] - 1)
@@ -230,10 +308,10 @@ def diff(left, right, work=None, context=3, out=None):
     while a or b:
         bad = [k for k in FIELDS if a[k] != b[k]] if a and b else ["length"]
         if bad:
-            if implicit_stop(a, b, before):
+            if implicit_stop(left, right, a, b, before, work):
                 a, stops = next(li, None), stops + 1
                 continue
-            if implicit_stop(b, a, before):
+            if implicit_stop(right, left, b, a, before, work):
                 b, stops = next(ri, None), stops + 1
                 continue
             print(f"DIVERGED after {same} equal steps: {', '.join(bad)}", file=out)
@@ -263,6 +341,8 @@ def diff(left, right, work=None, context=3, out=None):
     gas = [net_gas(e, s, work) for e, s in zip(ends, start)]
     if None in gas and all("spent" in e for e in ends):
         gas = [e["spent"] for e in ends]
+    if None in gas and None in start:
+        raise Unusable("a workload is required to compare zero-step execution gas")
     rows = [("success", *(e["success"] for e in ends)), ("output", *(e["output"] for e in ends))]
     if None not in gas:
         rows.append(("gas", *gas))

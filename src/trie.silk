@@ -194,7 +194,8 @@ pub fn stateRoot(w: &mut World) -> U256 {
       var x = mr(&mut ah)
       cur = x.next
       var gone = (x.flags & state.EXISTS) == 0 || (x.flags & state.DESTROYED) != 0
-      var swept = w.fork >= state.SPURIOUS && (x.flags & state.TOUCHED) != 0 && state.isEmpty(x)
+      var touched = (x.flags & state.TOUCHED) != 0 || (w.ripemdTouched && word.eq(x.addr, word.from64(3)))
+      var swept = w.fork >= state.SPURIOUS && touched && state.isEmpty(x)
       if (gone || swept) { continue }
       var slots = manyOf<Pair>(alloc(&mut tmp, (x.count + 1) * base.sizeOf<Pair>()))
       var m: usize = 0

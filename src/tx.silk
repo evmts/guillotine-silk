@@ -110,20 +110,42 @@ pub fn prepare(w: &mut World, to: U256, data: Bytes, list: *J, create: bool) -> 
   return cost
 }
 
+/// Resolve after authorizations, which can change the destination's designator.
+pub fn warmDelegation(w: &mut World, to: U256) -> void {
+  if (w.fork < state.PRAGUE) { return }
+  var th = account(w, to)
+  var t = mr(&mut th)
+  if (isDelegated(w, t)) { setWarm(w, delegate(t)) }
+}
+
 /// The EIP-4844 blob base fee for an excess blob gas value.
 pub fn blobFee(h: u32, excess: U256) -> U256 {
-  var d = word.from64(((h >= state.PRAGUE) ? 5007716 : 3338477))
+  if (word.isZero(excess)) { return word.from64(1) }
+  var d: u64 = ((h >= state.PRAGUE) ? 5007716 : 3338477)
   var all = word.not(word.zero())
-  var total = word.zero()
-  var term = d
+  // At excess >= 2^32 the first 128 ratios are each >= 4, so even
+  // term[128] / d is at least 2^256. Otherwise the product fits 320 bits:
+  // before each multiply term <= total < d * 2^256 and d < 2^23.
+  if (!word.fits64(excess) || excess.a >= 0x100000000) { return all }
+  var total: [5]u64 = {}
+  var term: [5]u64 = {d, 0, 0, 0, 0}
   var i: u64 = 1
-  while (!word.isZero(term)) {
-    if (!word.isZero(excess) && word.gt(term, word.divide(all, excess, false))) { return all }
-    total = word.add(total, term)
-    term = word.divide(word.mul(term, excess), word.mul(d, word.from64(i)), false)
+  while ((term[0] | term[1] | term[2] | term[3] | term[4]) != 0) {
+    var carry: u64 = 0
+    var j: usize = 0
+    while (j < 5) {
+      var low = base.wadd(total[j], term[j])
+      var sum = base.wadd(low, carry)
+      carry = base.b2u(low < total[j] || sum < low)
+      total[j] = sum
+      j = j + 1
+    }
+    if (total[4] >= d) { return all }
+    word.scale320(&mut term, excess.a, d * i)
     i = i + 1
   }
-  return word.divide(total, d, false)
+  word.scale320(&mut total, 1, d)
+  return U256 { .a = total[0], .b = total[1], .c = total[2], .d = total[3] }
 }
 
 fn addrBytes(a: &mut Arena, addr: U256) -> Bytes {
@@ -189,13 +211,13 @@ fn authorize(w: &mut World, auth: *J) -> void {
 }
 
 /// A cursor over RLP input.
-struct Cursor {
-  p: *const u8,
-  n: usize,
+pub struct Cursor {
+  pub p: *const u8,
+  pub n: usize,
 }
 
 /// Decodes one canonical RLP item and advances the cursor. `out` receives the payload.
-fn item(src: &mut Cursor, out: &mut Bytes, list: bool) -> bool {
+pub fn item(src: &mut Cursor, out: &mut Bytes, list: bool) -> bool {
   if (src.n == 0) { return false }
   var tag = @cast<usize>(rb(src.p, 0))
   if ((tag >= 192) != list) { return false }
@@ -210,6 +232,7 @@ fn item(src: &mut Cursor, out: &mut Bytes, list: bool) -> bool {
     skip = skip + k
   }
   if (skip > src.n || n > src.n - skip) { return false }
+  if (tag == 0x81 && rb(src.p, 1) < 0x80) { return false }
   out.p = off(src.p, skip)
   out.n = n
   src.p = off(src.p, skip + n)
@@ -217,8 +240,8 @@ fn item(src: &mut Cursor, out: &mut Bytes, list: bool) -> bool {
   return true
 }
 
-/// Checks that the fixture's raw transaction bytes carry a signature by `sender`.
-fn signedBy(w: &mut World, post: *J, kind: u64, sender: U256) -> bool {
+/// Checks the signature and returns the original transaction fields (without v,r,s).
+fn signedBy(w: &mut World, post: *J, kind: u64, sender: U256, payload: &mut Bytes) -> bool {
   var raw = json.hexBytes(&mut w.arena, json.get(post, "txbytes"))
   var src = Cursor { .p = raw.p, .n = raw.n }
   if (kind != 0) {
@@ -239,6 +262,7 @@ fn signedBy(w: &mut World, post: *J, kind: u64, sender: U256) -> bool {
     i = i + 1
   }
   var signing = Bytes { .p = body.p, .n = body.n - fields.n }
+  *payload = signing
   var vrs: [3]U256 = {}
   i = 0
   while (i < 3) {
@@ -281,6 +305,113 @@ fn signedBy(w: &mut World, post: *J, kind: u64, sender: U256) -> bool {
   word.store32(hash, keccak(signing.p, signing.n))
   if (word.isZero(sender)) { return false }
   return word.eq(sender, recover(hash, @cast<i32>(v.a), vrs[1], vrs[2]))
+}
+
+/// A zero width denotes an RLP integer. Addresses and hashes have fixed widths.
+fn fieldWord(src: &mut Cursor, expected: U256, width: usize) -> bool {
+  var x = noBytes()
+  if (!item(src, &mut x, false) || x.n > 32) { return false }
+  if (width == 0) {
+    if (x.n != 0 && rb(x.p, 0) == 0) { return false }
+  } else if (x.n != width) { return false }
+  return word.eq(word.loadN(x.p, x.n), expected)
+}
+
+fn fieldList(src: &mut Cursor, sub: &mut Cursor) -> bool {
+  var body = noBytes()
+  if (!item(src, &mut body, true)) { return false }
+  sub.p = body.p
+  sub.n = body.n
+  return true
+}
+
+fn hashList(src: &mut Cursor, arr: *J) -> bool {
+  var hashes = Cursor { .p = emptyBytes(), .n = 0 }
+  if (!fieldList(src, &mut hashes) || json.kind(arr) != json.ARRAY) { return false }
+  var i: usize = 0
+  while (i < json.count(arr)) {
+    if (!fieldWord(&mut hashes, json.num(json.at(arr, i)), 32)) { return false }
+    i = i + 1
+  }
+  return hashes.n == 0
+}
+
+fn accessFields(src: &mut Cursor, list: *J) -> bool {
+  var entries = Cursor { .p = emptyBytes(), .n = 0 }
+  if (!fieldList(src, &mut entries)) { return false }
+  var i: usize = 0
+  while (i < json.count(list)) {
+    var entry = json.at(list, i)
+    var fields = Cursor { .p = emptyBytes(), .n = 0 }
+    if (!fieldList(&mut entries, &mut fields)) { return false }
+    if (!fieldWord(&mut fields, json.num(json.get(entry, "address")), 20)) { return false }
+    var keys = json.get(entry, "storageKeys")
+    if (keys == 0) { keys = json.get(entry, "storage_keys") }
+    if (!hashList(&mut fields, keys) || fields.n != 0) { return false }
+    i = i + 1
+  }
+  return entries.n == 0
+}
+
+fn authorizationFields(src: &mut Cursor, auth: *J) -> bool {
+  var entries = Cursor { .p = emptyBytes(), .n = 0 }
+  if (!fieldList(src, &mut entries) || json.kind(auth) != json.ARRAY) { return false }
+  var i: usize = 0
+  while (i < json.count(auth)) {
+    var entry = json.at(auth, i)
+    var fields = Cursor { .p = emptyBytes(), .n = 0 }
+    if (!fieldList(&mut entries, &mut fields)) { return false }
+    if (!fieldWord(&mut fields, json.num(json.get(entry, "chainId")), 0)) { return false }
+    if (!fieldWord(&mut fields, json.num(json.get(entry, "address")), 20)) { return false }
+    if (!fieldWord(&mut fields, json.num(json.get(entry, "nonce")), 0)) { return false }
+    if (!fieldWord(&mut fields, json.num(json.get(entry, "v")), 0)) { return false }
+    if (!fieldWord(&mut fields, json.num(json.get(entry, "r")), 0)) { return false }
+    if (!fieldWord(&mut fields, json.num(json.get(entry, "s")), 0) || fields.n != 0) { return false }
+    i = i + 1
+  }
+  return entries.n == 0
+}
+
+/// Compare the signed legacy or typed payload with the exact selected JSON variant.
+fn sameTransaction(payload: Bytes, kind: u64, chain: U256, tx: *J, data: Bytes, limit: U256, value: U256, list: *J) -> bool {
+  var c = Cursor { .p = payload.p, .n = payload.n }
+  if (kind != 0 && !fieldWord(&mut c, chain, 0)) { return false }
+  if (!fieldWord(&mut c, json.num(json.get(tx, "nonce")), 0)) { return false }
+  if (kind < 2) {
+    if (!fieldWord(&mut c, json.num(json.get(tx, "gasPrice")), 0)) { return false }
+  } else {
+    if (!fieldWord(&mut c, json.num(json.get(tx, "maxPriorityFeePerGas")), 0)) { return false }
+    if (!fieldWord(&mut c, json.num(json.get(tx, "maxFeePerGas")), 0)) { return false }
+  }
+  if (!fieldWord(&mut c, limit, 0)) { return false }
+  var to = json.get(tx, "to")
+  if (json.stringBytes(to).n < 3) {
+    var dest = noBytes()
+    if (!item(&mut c, &mut dest, false) || dest.n != 0) { return false }
+  } else if (!fieldWord(&mut c, json.num(to), 20)) { return false }
+  if (!fieldWord(&mut c, value, 0)) { return false }
+  var input = noBytes()
+  if (!item(&mut c, &mut input, false) || input.n != data.n) { return false }
+  var different = unsafe { base.h_cmp(input.p, data.p, data.n) }
+  if (different != 0) { return false }
+  if (kind != 0 && !accessFields(&mut c, list)) { return false }
+  if (kind == 3) {
+    if (!fieldWord(&mut c, json.num(json.get(tx, "maxFeePerBlobGas")), 0)) { return false }
+    if (!hashList(&mut c, json.get(tx, "blobVersionedHashes"))) { return false }
+  }
+  if (kind == 4 && !authorizationFields(&mut c, json.get(tx, "authorizationList"))) { return false }
+  return c.n == 0
+}
+
+/// These are fixture errors and can never satisfy expectException.
+pub const BAD_SELECTION: u32 = 100
+pub const TX_MISMATCH: u32 = 101
+
+fn selected(arr: *J, index: *J) -> *J {
+  if (json.kind(arr) != json.ARRAY || json.kind(index) != json.UINT) { return @cast<*J>(0) }
+  var i = @cast<usize>(json.num(index).a)
+  if (i >= json.count(arr)) { return @cast<*J>(0) }
+  return json.at(arr, i)
 }
 
 pub const TYPE_4_TX_PRE_FORK: u32 = 1
@@ -359,11 +490,18 @@ pub fn floorGas(data: Bytes) -> i64 {
 pub fn transaction(w: &mut World, tx: *J, post: *J) -> u32 {
   var h = w.fork
   var idx = json.get(post, "indexes")
-  var di = @cast<usize>(json.num(json.get(idx, "data")).a)
-  var data = json.hexBytes(&mut w.arena, json.at(json.get(tx, "data"), di))
-  var value = json.num(json.at(json.get(tx, "value"), @cast<usize>(json.num(json.get(idx, "value")).a)))
-  var limit = json.num(json.at(json.get(tx, "gasLimit"), @cast<usize>(json.num(json.get(idx, "gas")).a)))
-  var list = json.at(json.get(tx, "accessLists"), di)
+  var di = json.get(idx, "data")
+  var input = selected(json.get(tx, "data"), di)
+  var amount = selected(json.get(tx, "value"), json.get(idx, "value"))
+  var gas = selected(json.get(tx, "gasLimit"), json.get(idx, "gas"))
+  if (!json.byteString(input) || !json.quantity(amount) || !json.quantity(gas)) { return BAD_SELECTION }
+  var data = json.hexBytes(&mut w.arena, input)
+  var value = json.num(amount)
+  var limit = json.num(gas)
+  var lists = json.get(tx, "accessLists")
+  var list = selected(lists, di)
+  // An explicit null variant selects a transaction without an access list.
+  if (lists != 0 && json.kind(list) != json.ARRAY && json.kind(list) != json.NULL_VALUE) { return BAD_SELECTION }
   var auth = json.get(tx, "authorizationList")
   var blobs = json.get(tx, "blobVersionedHashes")
   var hasAuth = auth != 0
@@ -377,7 +515,9 @@ pub fn transaction(w: &mut World, tx: *J, post: *J) -> u32 {
   if (chainId != 0 && !word.eq(json.num(chainId), w.chain)) { return INVALID_CHAINID }
   var origin = json.num(json.get(tx, "sender"))
   w.origin = origin
-  if (!signedBy(w, post, kind, origin)) { return INVALID_SIGNATURE_VRS }
+  var payload = noBytes()
+  if (!signedBy(w, post, kind, origin, &mut payload)) { return INVALID_SIGNATURE_VRS }
+  if (!sameTransaction(payload, kind, w.chain, tx, data, limit, value, list)) { return TX_MISMATCH }
   var sh = account(w, origin)
   var sender = mr(&mut sh)
   var toText = json.stringBytes(json.get(tx, "to"))
@@ -437,9 +577,7 @@ pub fn transaction(w: &mut World, tx: *J, post: *J) -> u32 {
   sender.nonce = sender.nonce + 1
   sender.flags = sender.flags | state.EXISTS
   if (hasAuth) { authorize(w, auth) }
-  var th = account(w, to)
-  var t = mr(&mut th)
-  if (!create && isDelegated(w, t)) { setWarm(w, delegate(t)) }
+  if (!create) { warmDelegation(w, to) }
   var gasLimit = @cast<i64>(limit.a)
   var f = newFrame(account(w, to))
   f.caller = w.origin

@@ -29,7 +29,7 @@ def run(binary, engine, path, mode):
     if (not isinstance(row, dict) or row.get("engine") != engine or row.get("mode") != mode
             or row.get("status") != "ok" or not isinstance(row.get("workload"), str)
             or not row["workload"] or type(row.get("success")) is not bool
-            or type(row.get("gas_used")) is not int or row["gas_used"] < 0
+            or type(row.get("gas_used")) is not int or not 0 <= row["gas_used"] < 1 << 64
             or not isinstance(row.get("output_hex"), str)
             or not re.fullmatch(r"0x(?:[a-fA-F0-9]{2})*", row["output_hex"])
             or type(row.get("median_ns")) not in (int, float)

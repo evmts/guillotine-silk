@@ -253,6 +253,7 @@ pub struct World {
   pub nhashes: usize,
   /// EEST defines ancestor hashes as the Keccak of the decimal block number.
   pub fixtureHashes: bool,
+  pub ripemdTouched: bool,
   pub refund: i64,
   pub logs: *u8,
   pub logsLen: usize,

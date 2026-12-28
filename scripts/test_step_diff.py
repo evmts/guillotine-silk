@@ -18,7 +18,7 @@ WORK = {
     "block": {"number": "0x1", "timestamp": "0x1", "coinbase": "0x0", "basefee": "0x7",
               "prevrandao": "0x0", "gas_limit": "0x7fffffffffffffff", "chain_id": "0x1"},
     "accounts": [{"address": CALLER, "balance": "0x64", "nonce": 3, "code": "0x", "storage": []},
-                 {"address": TARGET, "balance": "0x0", "nonce": 1, "code": "0x00",
+                 {"address": TARGET, "balance": "0x0", "nonce": 1, "code": "0x6001600201",
                   "storage": [["0x0", "0x5"]]}],
 }
 G = 0x100000 - 21000
@@ -101,6 +101,15 @@ class Diff(unittest.TestCase):
             self.assertEqual(check(a, b), (True, "AGREE on 3 steps, 1 implicit STOP\n"))
 
     def test_only_an_implicit_stop_may_be_missing(self):
+        for a, b in [(silk(ADD), silk(ADD + [STOP])), (silk(ADD + [STOP]), silk(ADD)),
+                     (geth(ADD), geth(ADD + [STOP]))]:
+            self.assertFalse(check(a, b)[0])
+        explicit = copy.deepcopy(WORK)
+        explicit["accounts"][1]["code"] += "00"
+        self.assertFalse(check(silk(ADD), geth(ADD + [STOP]), explicit)[0])
+        explicit["accounts"].append({"address": INNER, "code": "0x600160020100"})
+        explicit["accounts"][1]["code"] = "0xef0100" + INNER[2:]
+        self.assertFalse(check(silk(ADD), geth(ADD + [STOP]), explicit)[0])
         for extra in [(9, 0, G - 9, 1, [3], 0, 0), (5, 0x5B, G - 9, 1, [3], 0, 0)]:
             self.assertFalse(check(silk(ADD), geth(ADD + [extra]))[0])
         revert = [(0, 0xFD, G, 1, [0, 0], 0, 0)]
@@ -114,7 +123,11 @@ class Diff(unittest.TestCase):
         both = [call, push, (3, 0x00, 96, 2, [0], 0, 0), end]
         self.assertTrue(check(silk([call, push, end], gas=21050), geth(both, 50))[0])
         # Both frames run off their code, so --trace ends inside the inner one.
-        self.assertTrue(check(silk([call, push], gas=21050), geth(both, 50))[0])
+        work = copy.deepcopy(WORK)
+        work["accounts"][1]["code"] = "0xf1"
+        self.assertTrue(check(silk([call, push], gas=21050), geth(both, 50), work)[0])
+        work["accounts"].append({"address": "0xbb", "code": "0x61000000"})
+        self.assertFalse(check(silk([call, push, end], gas=21050), geth(both, 50), work)[0])
 
     def test_empty_init_code(self):
         for size, same in [(0, True), (1, False)]:
@@ -175,6 +188,19 @@ class Diff(unittest.TestCase):
     def test_precompile_call_has_no_steps(self):
         self.assertTrue(check(silk([], gas=24000), revm([], 24000))[0])
         self.assertFalse(check(silk([], gas=24000), revm([], 24001))[0])
+        work = copy.deepcopy(WORK)
+        work["tx"]["to"] = "0x04"
+        self.assertTrue(check(silk([], gas=21015), geth([], spent=15), work)[0])
+        self.assertFalse(check(silk([], gas=21015), geth([], spent=14), work)[0])
+        with self.assertRaisesRegex(S.Unusable, "workload"):
+            check(silk([], gas=21015), geth([], spent=15), None)
+        work["tx"]["input"] = "0x0100"
+        self.assertTrue(check(silk([], gas=21050), geth([], spent=18), work)[0])
+        work["tx"]["access_list"] = [{"address": INNER, "storage_keys": ["0x0"]}]
+        self.assertTrue(check(silk([], gas=25338), geth([], spent=18), work)[0])
+        work["tx"]["access_list"] = {}
+        with self.assertRaisesRegex(S.Unusable, "access list"):
+            check(silk([], gas=21050), geth([], spent=18), work)
 
 
 class Export(unittest.TestCase):
@@ -182,7 +208,8 @@ class Export(unittest.TestCase):
         t = S.state_test(WORK)["t"]
         self.assertEqual(list(t["post"]), ["Osaka"])
         self.assertEqual(t["transaction"]["sender"], CALLER)
-        self.assertEqual(t["transaction"]["nonce"], "0x3")
+        self.assertEqual(t["transaction"]["nonce"], "0x2")
+        self.assertEqual(t["pre"][CALLER]["nonce"], "0x2")
         self.assertEqual(int(t["pre"][CALLER]["balance"], 16), 100 + 7 * 0x100000)
         self.assertEqual(t["pre"][TARGET]["storage"], {S.word(0): S.word(5)})
         self.assertNotIn("accessLists", t["transaction"])
@@ -198,6 +225,9 @@ class Export(unittest.TestCase):
 
     def test_refuses_what_a_reference_would_reject(self):
         for path, value, why in [(("tx", "gas_limit"), "0x1000001", "transaction cap"),
+                                 (("tx", "gas_limit"), 20999, "intrinsic"),
+                                 (("accounts", 0, "nonce"), (1 << 64) - 1, "nonce"),
+                                 (("accounts", 0, "code"), "0x00", "sender code"),
                                  (("tx", "to"), "0x", "contract creation"),
                                  (("tx", "to"), None, "contract creation"),
                                  (("block", "gas_limit"), "0x10", "block gas limit"),
@@ -212,6 +242,61 @@ class Export(unittest.TestCase):
             at[path[-1]] = value
             with self.assertRaisesRegex(S.Unusable, why):
                 S.state_test(work)
+
+    def test_gas_thresholds(self):
+        work = copy.deepcopy(WORK)
+        work["tx"]["input"] = "0x01"
+        for fork, minimum in [("CANCUN", 21016), ("PRAGUE", 21040), ("OSAKA", 21040)]:
+            work["hardfork"] = fork
+            work["tx"]["gas_limit"] = minimum - 1
+            with self.assertRaisesRegex(S.Unusable, "intrinsic|floor"):
+                S.state_test(work)
+            work["tx"]["gas_limit"] = minimum
+            S.state_test(work)
+        work["tx"]["access_list"] = [{"address": INNER, "storageKeys": ["0x0"]}]
+        work["tx"]["gas_limit"] = 25315
+        with self.assertRaisesRegex(S.Unusable, "intrinsic"):
+            S.state_test(work)
+        work["tx"]["gas_limit"] += 1
+        S.state_test(work)
+
+    def test_delegated_sender(self):
+        work = copy.deepcopy(WORK)
+        work["accounts"][0]["code"] = "0xef0100" + INNER[2:]
+        for fork in ("PRAGUE", "OSAKA"):
+            work["hardfork"] = fork
+            self.assertEqual(S.state_test(work)["t"]["pre"][CALLER]["code"], "0xef0100" + INNER[2:])
+        work["hardfork"] = "CANCUN"
+        with self.assertRaisesRegex(S.Unusable, "sender code"):
+            S.state_test(work)
+
+    def test_chain_id_is_explicit(self):
+        work = copy.deepcopy(WORK)
+        work["accounts"][1]["code"] = "0x465f5260205ff3"  # return CHAINID
+        for chain in (None, 0, 2):
+            if chain is None:
+                del work["block"]["chain_id"]
+            else:
+                work["block"]["chain_id"] = chain
+            with self.assertRaisesRegex(S.Unusable, "chain id"):
+                S.state_test(work)
+        work["block"]["chain_id"] = 1
+        self.assertEqual(S.state_test(work)["t"]["pre"][TARGET]["code"], "0x465f5260205ff3")
+
+    def test_execution_nonce(self):
+        work = copy.deepcopy(WORK)
+        work["accounts"][1]["code"] = "0x333f5f5260205ff3"  # return EXTCODEHASH(CALLER)
+        work["block"]["basefee"] = work["tx"]["gas_price"] = 0
+        for balance in (0, 50):
+            work["accounts"][0].update(balance=balance, nonce=0)
+            with self.assertRaisesRegex(S.Unusable, "zero execution-time"):
+                S.state_test(work)
+            for nonce in (1, 3):
+                work["accounts"][0]["nonce"] = nonce
+                test = S.state_test(work)["t"]
+                self.assertEqual(test["transaction"]["nonce"], hex(nonce - 1))
+                self.assertEqual(S.num(test["pre"][CALLER]["nonce"]) + 1, nonce)
+                self.assertEqual(S.num(test["pre"][CALLER]["balance"]), balance)
 
 
 class Command(unittest.TestCase):

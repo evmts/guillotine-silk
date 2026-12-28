@@ -210,6 +210,10 @@ static char **paths;
 static size_t files;
 static int walk_visit(const char *path, const struct stat *st, int type) {
   (void)st;
+  if (type == FTW_DNR || type == FTW_NS) {
+    fprintf(stderr, "cannot traverse fixture path: %s\n", path);
+    return 1;
+  }
   size_t n = strlen(path);
   if (type == FTW_F && n > 5 && !strcmp(path + n - 5, ".json")) {
     if (files % 1024 == 0) {
@@ -217,7 +221,10 @@ static int walk_visit(const char *path, const struct stat *st, int type) {
       if (!paths)
         abort();
     }
-    paths[files++] = strdup(path);
+    paths[files] = strdup(path);
+    if (!paths[files])
+      return 1;
+    files++;
   }
   return 0;
 }
@@ -244,23 +251,45 @@ uint64_t *h_shared(size_t words) {
 uint64_t h_fetch_add(uint64_t *p, uint64_t x) {
   return atomic_fetch_add((_Atomic uint64_t *)p, x);
 }
+static pid_t workers[255];
+static int launched, launch_error;
 // Fork n-1 children. Returns this process's worker index: 0 in the parent.
 int h_fork_workers(int n) {
+  launched = launch_error = 0;
   fflush(NULL);
   for (int i = 1; i < n; i++) {
+    if (launched == (int)(sizeof workers / sizeof workers[0])) {
+      launch_error = 1;
+      break;
+    }
     pid_t pid = fork();
-    if (pid < 0)
-      abort();
+    if (pid < 0) {
+      perror("fork");
+      launch_error = 1;
+      break;
+    }
     if (pid == 0)
       return i;
+    workers[launched++] = pid;
   }
   return 0;
 }
-// Wait for every child. Returns how many exited abnormally.
+// Wait for our workers only. Any launch, wait or child error fails the run.
 int h_join_workers(void) {
-  int bad = 0, status;
-  while (wait(&status) > 0)
-    bad += !(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  int bad = launch_error;
+  while (launched) {
+    pid_t pid = workers[--launched], result;
+    int status;
+    do {
+      result = waitpid(pid, &status, 0);
+    } while (result < 0 && errno == EINTR);
+    if (result < 0) {
+      perror("waitpid");
+      bad++;
+    } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+      bad++;
+    }
+  }
   return bad;
 }
 

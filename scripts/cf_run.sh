@@ -71,7 +71,12 @@ if [[ "$NEED_DEPS" == 1 ]]; then
   PIDS+=($!)
 fi
 if [[ "$NEED_EEST" == 1 ]]; then
-  (if cached "$EEST_URL"; then unpack "$EEST_URL" /tmp/eest; else ./scripts/fixtures.sh eest; fi) &
+  (
+    if cached "$EEST_URL"; then unpack "$EEST_URL" /tmp/eest; else ./scripts/fixtures.sh eest; fi
+    count=$(find /tmp/eest/fixtures/state_tests -type f -name "*.json" | wc -l)
+    echo "EEST state-test files: $count"
+    [[ $count == 10693 ]] || { echo "Expected 10693 EEST files" >&2; exit 1; }
+  ) &
   PIDS+=($!)
 fi
 if [[ "$NEED_BENCH" == 1 ]]; then
