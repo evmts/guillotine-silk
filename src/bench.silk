@@ -14,7 +14,7 @@ import json
 import tx { initAccount, prepare, floorGas }
 import observe
 import vm { Frame, CallResult, newFrame, invokeMode }
-import fmt { newOut, put, putEscaped, putU64, putHex, flush, parseInt }
+import fmt { newOut, put, putC, putEscaped, putU64, putHex, flush, parseInt }
 
 /// Loads the workload's block, accounts and transaction into `w` and fills the top-level frame.
 /// With a cache world, accounts inherit its schedules and heat.
@@ -106,6 +106,22 @@ fn scheduleAll(w: &mut World) -> void {
   }
 }
 
+fn workloadError(path: *const u8, message: []const u8, forkName: Bytes) -> i32 {
+  var o = newOut()
+  put(&mut o, "Workload ")
+  putC(&mut o, path)
+  put(&mut o, message)
+  if (forkName.n != 0) {
+    put(&mut o, " \"")
+    putEscaped(&mut o, forkName)
+    put(&mut o, "\". Choose CANCUN, PRAGUE or OSAKA")
+  }
+  put(&mut o, "\n")
+  flush(&mut o, 2)
+  unsafe { base.h_free(o.p) }
+  return 2
+}
+
 pub fn benchMain() -> i32 {
   var argc = unsafe { h_argc() }
   var path: *const u8 = base.emptyBytes()
@@ -165,18 +181,22 @@ pub fn benchMain() -> i32 {
     if (cstrEq(text, "1")) { tier = state.TIER_FORCE1 }
   }
   var doc = unsafe { h_json_read(path) }
+  // h_json_read already prints the path and the yyjson read or parse error.
   if (doc == 0) { return 2 }
   var root = unsafe { h_json_root(nn(doc)) }
   var name = json.stringBytes(json.get(root, "name"))
   var forkName = json.stringBytes(json.get(root, "hardfork"))
-  if (name.n == 0 || !json.has(json.get(root, "tx")) || !json.has(json.get(root, "accounts"))) { return 2 }
+  if (name.n == 0) { return workloadError(path, " requires a nonempty name", noBytes()) }
+  if (!json.has(json.get(root, "tx"))) { return workloadError(path, " is missing tx", noBytes()) }
+  if (!json.has(json.get(root, "accounts"))) { return workloadError(path, " is missing accounts", noBytes()) }
+  if (forkName.n == 0) { return workloadError(path, " requires a nonempty hardfork", noBytes()) }
   var fork = state.OSAKA
   if (bytesEq(forkName, "CANCUN")) {
     fork = state.CANCUN
   } else if (bytesEq(forkName, "PRAGUE")) {
     fork = state.PRAGUE
   } else if (!bytesEq(forkName, "OSAKA")) {
-    return 2
+    return workloadError(path, " uses unsupported hardfork", forkName)
   }
   var limit = @cast<i64>(json.num(json.get(json.get(root, "tx"), "gas_limit")).a)
   if (tracing && !profile) { tier = state.TIER_FORCE0 }

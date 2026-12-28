@@ -43,6 +43,13 @@ def run(tool, *args, **env):
 
 def check_bench(root):
     path, out = root / "workload.json", root / "trace"
+    # The host reports both file and JSON errors. Each must appear exactly once.
+    for contents in (None, "{"):
+        if contents is not None:
+            path.write_text(contents)
+        code, text, err = run("bench", "--workload", path, "--trace", "-")
+        assert (code, text) == (2, ""), (code, text, err)
+        assert err.startswith(f"{path}: ") and err.count("\n") == 1 and err[len(str(path)) + 2:].strip(), err
     # Run out of gas, then retry with enough.
     for fork, gas, want in (("OSAKA", 60_000, (False, 60_000, "0x")),
                             ("OSAKA", 400_000, (True, GAS, OUTPUT)),
@@ -69,6 +76,17 @@ def check_bench(root):
         *steps, last = map(json.loads, out.read_text().splitlines())
         same(last)
         assert sum(s["opName"] == "REVERT" and s["depth"] == 2 for s in steps) == CALLS * want[0]
+
+    workload = json.loads(path.read_text())
+    for field, reason in (("name", "requires a nonempty name"), ("tx", "is missing tx"),
+                          ("accounts", "is missing accounts"), ("hardfork", "requires a nonempty hardfork")):
+        bad = workload.copy()
+        del bad[field]
+        path.write_text(json.dumps(bad))
+        assert run("bench", "--workload", path, "--trace", "-") == (2, "", f"Workload {path} {reason}\n")
+    path.write_text(json.dumps(workload | {"hardfork": "LONDON"}))
+    assert run("bench", "--workload", path, "--trace", "-") == (
+        2, "", f'Workload {path} uses unsupported hardfork "LONDON". Choose CANCUN, PRAGUE or OSAKA\n')
 
 
 def case(error, raw):
