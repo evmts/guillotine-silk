@@ -85,6 +85,7 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(len(verdicts), 90)
         self.assertEqual({k: v for k, v in verdicts.items() if v != "PASS"}, {row: verdict})
         self.assertIn("rows 90 mismatches 1\n", result.stdout)
+        self.assertNotIn(f"{row[0]}: median", result.stdout)
 
     def test_identical_outcomes_pass_in_both_modes(self):
         # The runners differ in time, and w07 fails in both: neither is a parity difference.
@@ -116,8 +117,9 @@ class CompareTest(unittest.TestCase):
                 original = path.read_text()
                 self.alter(self.silk, mode, name, **{field: value})
                 row = (mode, value if field == "workload" else name)
-                self.assert_only_mismatch(self.compare(), row, field)
+                result = self.compare()
                 path.write_text(original)
+                self.assert_only_mismatch(result, row, field)
 
     def test_a_row_with_several_differences_counts_once(self):
         self.alter(self.silk, "warm", "w03", success=False, gas_used=1, output_hex="0x")
@@ -126,16 +128,18 @@ class CompareTest(unittest.TestCase):
     def test_an_invalid_runner_row_aborts_the_comparison(self):
         # Every consensus field still agrees, so only the row's validity can reject it.
         for binary in (self.zig, self.silk):
-            for field, value in (("status", "error"), ("engine", "revm"), ("mode", "warm")):
+            for field, value in (("status", "error"), ("engine", "revm"), ("mode", "warm"),
+                                 ("success", 1), ("gas_used", 21001.0), ("median_ns", True),
+                                 ("median_ns", -1), ("output_hex", "0xz1")):
                 with self.subTest(runner=binary.name, field=field):
                     path = Path(f"{binary}.rows", "cold", "w01.json")
                     original = path.read_text()
                     self.alter(binary, "cold", "w01", **{field: value})
                     result = self.compare("cold")
+                    path.write_text(original)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(self.verdicts(result), {("cold", "w00"): "PASS"})
                     self.assertNotIn("mismatches", result.stdout)
-                    path.write_text(original)
 
     def test_a_runner_that_crashes_after_printing_a_row_aborts_the_comparison(self):
         Path(f"{self.silk}.rows", "cold", "w01.json.crash").touch()
