@@ -154,6 +154,10 @@ NEED_BENCH=1 ./scripts/cf_run.sh './scripts/build.sh && build/guillotine-silk-be
 NEED_BENCH=1 ./scripts/cf_run.sh './scripts/build.sh && python3 scripts/check_trace.py'
 ```
 
+For workloads with step traces, `check_trace.py` compares the top 20 distinct opcodes
+and trigrams with the step histogram in both modes. Ties at the cutoff may appear in
+any order. Run `python3 scripts/test_check_trace.py` for the offline ranking tests.
+
 The profile times the ordinary transaction call. Separate replays count dispatches and raw
 opcodes, and must match its outcome. [PERF_REVIEW.md](PERF_REVIEW.md) covers the timing
 boundaries, cache keys, stack guards and remaining costs.

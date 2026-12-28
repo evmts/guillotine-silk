@@ -59,8 +59,12 @@ def check_steps(path, dest):
         same(p, last)
         assert len(rows) == p["total_evm_ops"]
         for key, hist in [("top_opcodes", Counter(names)), ("top_trigrams", triples)]:
-            assert len(p[key]) == min(20, len(hist))
-            assert all(hist[name] == n for name, n in p[key])
+            ranking = p[key]
+            assert len({name for name, _ in ranking}) == len(ranking), (key, "duplicate name")
+            assert all(hist[name] == n for name, n in ranking), (key, "wrong count")
+            # Compare frequencies only so tied names can trade places at the cutoff.
+            expected = [n for _, n in hist.most_common(20)]
+            assert [n for _, n in ranking] == expected, (key, ranking, expected)
     return rows, last
 
 
